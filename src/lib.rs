@@ -20,6 +20,7 @@ pub mod scaling;
 pub mod selftest;
 pub mod service;
 pub mod state;
+pub mod sysfs_nodes;
 pub mod utils;
 pub mod writer;
 

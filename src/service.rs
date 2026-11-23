@@ -57,11 +57,16 @@ impl Inner {
 
     /// Read the screen state, preferring the framework's live
     /// `debug.tracing.screen_state` property if set, otherwise the tracked atomic.
+    /// Note: if `debug.tracing.screen_state` reports SCREEN_STATE_DOZE_SUSPEND (4),
+    /// we coerce it to SCREEN_STATE_DOZE (3) because this panel does not support DOZE_SUSPEND.
     pub fn current_screen_state(&self) -> i32 {
-        if let Some(prop_state) = crate::properties::get_prop_int("debug.tracing.screen_state") {
+        if let Some(mut prop_state) = crate::properties::get_prop_int("debug.tracing.screen_state") {
             if (crate::constants::SCREEN_STATE_OFF..=crate::constants::SCREEN_STATE_DOZE_SUSPEND)
                 .contains(&prop_state)
             {
+                if prop_state == crate::constants::SCREEN_STATE_DOZE_SUSPEND {
+                    prop_state = crate::constants::SCREEN_STATE_DOZE;
+                }
                 let current = self.screen_state.load(Ordering::SeqCst);
                 if current != prop_state {
                     self.screen_state.store(prop_state, Ordering::SeqCst);
@@ -69,7 +74,12 @@ impl Inner {
                 return prop_state;
             }
         }
-        self.screen_state.load(Ordering::SeqCst)
+        let current = self.screen_state.load(Ordering::SeqCst);
+        if current == crate::constants::SCREEN_STATE_DOZE_SUSPEND {
+            crate::constants::SCREEN_STATE_DOZE
+        } else {
+            current
+        }
     }
 
     /// Whether the panel is fully off.
@@ -108,7 +118,10 @@ impl Inner {
     /// re-writing the same value leaves the panel dark. Going off therefore
     /// drops the panel to 0, and coming back to ON raises it to the brightness
     /// that was requested, as a real change the driver cannot skip.
-    pub fn apply_screen_state(&self, state: i32, dbg: bool) {
+    pub fn apply_screen_state(&self, mut state: i32, dbg: bool) {
+        if state == crate::constants::SCREEN_STATE_DOZE_SUSPEND {
+            state = crate::constants::SCREEN_STATE_DOZE;
+        }
         let prev = self.screen_state.swap(state, Ordering::SeqCst);
         if prev == state {
             return;
