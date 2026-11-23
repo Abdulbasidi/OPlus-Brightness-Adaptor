@@ -66,8 +66,7 @@ impl Inner {
                 .contains(&prop_state)
             {
                 let effective_state = if prop_state == crate::constants::SCREEN_STATE_DOZE_SUSPEND {
-                    crate::properties::set_prop("debug.tracing.screen_state", "3");
-                    crate::constants::SCREEN_STATE_DOZE
+                                        crate::constants::SCREEN_STATE_DOZE
                 } else {
                     prop_state
                 };
@@ -80,8 +79,7 @@ impl Inner {
         }
         let current = self.screen_state.load(Ordering::SeqCst);
         if current == crate::constants::SCREEN_STATE_DOZE_SUSPEND {
-            crate::properties::set_prop("debug.tracing.screen_state", "3");
-            self.screen_state.store(crate::constants::SCREEN_STATE_DOZE, Ordering::SeqCst);
+                        self.screen_state.store(crate::constants::SCREEN_STATE_DOZE, Ordering::SeqCst);
             crate::constants::SCREEN_STATE_DOZE
         } else {
             current
@@ -133,8 +131,7 @@ impl Inner {
     /// that was requested, as a real change the driver cannot skip.
     pub fn apply_screen_state(&self, mut state: i32, dbg: bool) {
         if state == crate::constants::SCREEN_STATE_DOZE_SUSPEND {
-            crate::properties::set_prop("debug.tracing.screen_state", "3");
-            state = crate::constants::SCREEN_STATE_DOZE;
+                        state = crate::constants::SCREEN_STATE_DOZE;
         }
         let prev = self.screen_state.swap(state, Ordering::SeqCst);
         if prev == state {
