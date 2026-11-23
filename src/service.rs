@@ -55,13 +55,35 @@ impl Inner {
         }
     }
 
+    /// Read the screen state, preferring the framework's live
+    /// `debug.tracing.screen_state` property if set, otherwise the tracked atomic.
+    pub fn current_screen_state(&self) -> i32 {
+        if let Some(prop_state) = crate::properties::get_prop_int("debug.tracing.screen_state") {
+            if (crate::constants::SCREEN_STATE_OFF..=crate::constants::SCREEN_STATE_DOZE_SUSPEND)
+                .contains(&prop_state)
+            {
+                let current = self.screen_state.load(Ordering::SeqCst);
+                if current != prop_state {
+                    self.screen_state.store(prop_state, Ordering::SeqCst);
+                }
+                return prop_state;
+            }
+        }
+        self.screen_state.load(Ordering::SeqCst)
+    }
+
     /// Whether the panel is fully off.
-    ///
-    /// `debug.tracing.screen_state` reports 2 = ON, 3 = DOZE (AOD), 4 =
-    /// DOZE_SUSPEND and 0/1 = OFF. Only 2 means the panel is lit for the user.
     pub fn is_screen_off(&self) -> bool {
-        let state = self.screen_state.load(Ordering::SeqCst);
+        let state = self.current_screen_state();
         state == crate::constants::SCREEN_STATE_OFF
+            || state == crate::constants::SCREEN_STATE_OFF_AOD
+    }
+
+    /// Whether AOD or Doze is active.
+    pub fn is_doze_or_aod(&self) -> bool {
+        let state = self.current_screen_state();
+        state == crate::constants::SCREEN_STATE_DOZE
+            || state == crate::constants::SCREEN_STATE_DOZE_SUSPEND
             || state == crate::constants::SCREEN_STATE_OFF_AOD
     }
 
@@ -70,7 +92,7 @@ impl Inner {
     /// The AOD-capable states are floored at the panel's own minimum level
     /// (`hw_min`, falling back to 1) instead of being turned off.
     fn off_level(&self) -> i32 {
-        match self.screen_state.load(Ordering::SeqCst) {
+        match self.current_screen_state() {
             crate::constants::SCREEN_STATE_OFF_AOD
             | crate::constants::SCREEN_STATE_DOZE
             | crate::constants::SCREEN_STATE_DOZE_SUSPEND => self.hw_min,
@@ -182,6 +204,13 @@ impl Inner {
             // The panel is off: keep it at the off level rather than applying
             // the user brightness, so the value it is restored to on wake
             // differs from the one it was left at.
+            self.write_sysfs(self.off_level(), dbg);
+            return;
+        }
+
+        if self.is_doze_or_aod() {
+            // In AOD/Doze: keep panel at doze level (floored at hw_min),
+            // do not blast full daytime brightness onto the sleeping panel.
             self.write_sysfs(self.off_level(), dbg);
             return;
         }
@@ -392,6 +421,22 @@ impl IDisplayPanelFeature for PanelService {
             return Ok(0);
         }
 
+        if feature == feature::AOD {
+            let val = self
+                .inner
+                .store
+                .get(display, feature)
+                .and_then(|v| match v {
+                    Value::Int(n) => Some(n),
+                    _ => None,
+                })
+                .unwrap_or(1);
+            let mut produced = vec![val];
+            produced.resize(slots, 0);
+            *feature_values = produced;
+            return Ok(0);
+        }
+
         if let Some(value) = self.inner.store.get(display, feature) {
             let mut produced: Vec<i32> = match &value {
                 Value::Ints(v) => v.clone(),
@@ -450,13 +495,34 @@ impl IDisplayPanelFeature for PanelService {
             return Ok(0);
         }
 
-        if feature == feature::POWER
-            || feature == feature::POWER_STATUS
-            || feature == feature::CLOSE_BL_FLAG
-        {
-            // Panel-feature encoding: 0/3 = off, 1/2 = on.
-            self.inner.apply_power_state(val == 1 || val == 2, dbg);
+        if feature == feature::POWER_STATUS {
+            // Android wakefulness: 0=ASLEEP, 1=AWAKE, 2=DREAMING, 3=DOZING
+            let new_state = match val {
+                1 => crate::constants::SCREEN_STATE_ON,
+                2 | 3 => crate::constants::SCREEN_STATE_DOZE,
+                _ => crate::constants::SCREEN_STATE_OFF,
+            };
+            self.inner.apply_screen_state(new_state, dbg);
             self.inner.store.set(display, feature, &Value::Int(val));
+            return Ok(0);
+        }
+
+        if feature == feature::POWER || feature == feature::CLOSE_BL_FLAG {
+            if val == 1 || val == 2 {
+                self.inner.apply_screen_state(crate::constants::SCREEN_STATE_ON, dbg);
+            } else if !self.inner.is_doze_or_aod() {
+                self.inner.apply_screen_state(crate::constants::SCREEN_STATE_OFF, dbg);
+            }
+            self.inner.store.set(display, feature, &Value::Int(val));
+            return Ok(0);
+        }
+
+        if feature == feature::AOD {
+            // AOD mode / doze brightness parameter
+            self.inner.store.set(display, feature, &Value::Int(val));
+            if self.inner.is_doze_or_aod() {
+                self.inner.write_sysfs(self.inner.hw_min, dbg);
+            }
             return Ok(0);
         }
 
@@ -632,5 +698,52 @@ mod tests {
         assert!(service
             .r#setDisplayPanelFeatureValue(feature::DIMLAY_HBM, &[1])
             .is_err());
+    }
+
+    #[test]
+    fn power_status_wakefulness_doze_handling() {
+        let range = Arc::new(RwLock::new(BrightnessRange::new(222, 8191)));
+        let (service, inner) = PanelService::new(1, 511, range, None);
+
+        // Wakefulness 3 = DOZING -> should enter DOZE and keep panel lit (hw_min)
+        service
+            .r#setDisplayPanelFeatureValue(feature::POWER_STATUS, &[3])
+            .unwrap();
+        assert_eq!(inner.screen_state.load(Ordering::SeqCst), crate::constants::SCREEN_STATE_DOZE);
+        assert!(!inner.is_screen_off());
+        assert!(inner.is_doze_or_aod());
+        assert_eq!(inner.off_level(), 1);
+
+        // Wakefulness 1 = AWAKE -> should restore ON
+        service
+            .r#setDisplayPanelFeatureValue(feature::POWER_STATUS, &[1])
+            .unwrap();
+        assert_eq!(inner.screen_state.load(Ordering::SeqCst), crate::constants::SCREEN_STATE_ON);
+        assert!(!inner.is_screen_off());
+        assert!(!inner.is_doze_or_aod());
+
+        // Wakefulness 0 = ASLEEP -> should enter OFF
+        service
+            .r#setDisplayPanelFeatureValue(feature::POWER_STATUS, &[0])
+            .unwrap();
+        assert_eq!(inner.screen_state.load(Ordering::SeqCst), crate::constants::SCREEN_STATE_OFF);
+        assert!(inner.is_screen_off());
+        assert_eq!(inner.off_level(), 0);
+    }
+
+    #[test]
+    fn aod_feature_returns_valid_nit() {
+        let range = Arc::new(RwLock::new(BrightnessRange::new(222, 8191)));
+        let (service, _inner) = PanelService::new(1, 511, range, None);
+
+        let mut values = vec![0i32; 1];
+        // Before any set, AOD should return default (1) rather than failing
+        assert_eq!(service.r#getDisplayPanelFeatureValue(feature::AOD, &mut values).unwrap(), 0);
+        assert_eq!(values, vec![1]);
+
+        // After setting to 0, should return 0
+        service.r#setDisplayPanelFeatureValue(feature::AOD, &[0]).unwrap();
+        assert_eq!(service.r#getDisplayPanelFeatureValue(feature::AOD, &mut values).unwrap(), 0);
+        assert_eq!(values, vec![0]);
     }
 }
