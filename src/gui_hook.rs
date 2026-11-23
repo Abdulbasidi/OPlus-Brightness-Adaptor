@@ -2,8 +2,9 @@ use std::io;
 
 use crate::elf::{Elf, Symbol};
 use crate::gui_payload::{
-    ABI_MODE, COUNTA, COUNTB, DPTR, FLOATS, LUT, PATHBUF, PAYLOAD, STATE, STATE_LEN,
-    STRUCT_OFFSET, STUB_SET, STUB_SUPPORT, SUPPORT_ABI, WRESULT,
+    ABI_MODE, COUNTA, COUNTB, COUNT_POWER, COUNT_POWER_CLAMPED, DISPLACED_POWER, DPTR, FLOATS,
+    LAST_POWER_MODE, LUT, PATHBUF, PAYLOAD, RET_POWER, STATE, STATE_LEN, STRUCT_OFFSET,
+    STUB_POWER, STUB_SET, STUB_SUPPORT, SUPPORT_ABI, WRESULT,
 };
 use crate::hwc_hook::{
     discover_backlight, encode_branch, find_free_holes, find_svc_gadget, poke_bytes, poke32,
@@ -74,8 +75,10 @@ pub struct GuiTarget {
     pub lib_path: String,
     pub set_brightness: u64,
     pub get_support: u64,
+    pub set_power_mode: u64,
     pub set_name: String,
     pub support_name: String,
+    pub power_name: String,
     pub abi_mode: u32,
     pub support_abi: u32,
     pub struct_offset: u32,
@@ -135,6 +138,21 @@ pub fn score_get_support(name: &str) -> Option<(u32, SupportAbi)> {
     Some((score, abi))
 }
 
+pub fn score_set_power_mode(name: &str) -> Option<u32> {
+    if !name.contains("setDisplayPowerMode") && !name.contains("setPowerMode") {
+        return None;
+    }
+    let mut score = 50;
+    if name.contains("SurfaceComposerClient") {
+        score += 40;
+    } else if name.contains("BpSurfaceComposer") {
+        score += 30;
+    } else if name.contains("SurfaceComposer") {
+        score += 20;
+    }
+    Some(score)
+}
+
 pub fn find_system_server() -> Option<(i32, String)> {
     for entry in std::fs::read_dir("/proc").ok()? {
         let entry = match entry.ok() {
@@ -173,9 +191,10 @@ fn resolve_symbols(
     maps: &[MapLine],
     elf: &Elf,
     lib_path: &str,
-) -> Option<(u64, u64, String, String, SetBrightnessAbi, SupportAbi)> {
+) -> Option<(u64, u64, u64, String, String, String, SetBrightnessAbi, SupportAbi)> {
     let mut best_set: Option<(&Symbol, u32, SetBrightnessAbi)> = None;
     let mut best_sup: Option<(&Symbol, u32, SupportAbi)> = None;
+    let mut best_power: Option<(&Symbol, u32)> = None;
 
     for s in &elf.symbols {
         if s.value == 0 {
@@ -195,10 +214,18 @@ fn resolve_symbols(
                 best_sup = Some((s, total, abi));
             }
         }
+        if let Some(score) = score_set_power_mode(&s.name) {
+            let bonus = if s.dynamic { 5 } else { 0 };
+            let total = score + bonus;
+            if best_power.as_ref().map(|b| total > b.1).unwrap_or(true) {
+                best_power = Some((s, total));
+            }
+        }
     }
 
     let (set_sym, set_score, set_abi) = best_set?;
     let (sup_sym, sup_score, sup_abi) = best_sup?;
+    let (power_sym, power_score) = best_power?;
 
     log_d(&format!(
         "[GuiHook] matched setDisplayBrightness: \"{}\" (score={}, abi={:?})",
@@ -208,15 +235,22 @@ fn resolve_symbols(
         "[GuiHook] matched getDisplayBrightnessSupport: \"{}\" (score={}, abi={:?})",
         sup_sym.name, sup_score, sup_abi
     ));
+    log_d(&format!(
+        "[GuiHook] matched setDisplayPowerMode: \"{}\" (score={})",
+        power_sym.name, power_score
+    ));
 
     let set_addr = runtime_address(maps, elf, lib_path, set_sym.value)?;
     let sup_addr = runtime_address(maps, elf, lib_path, sup_sym.value)?;
+    let power_addr = runtime_address(maps, elf, lib_path, power_sym.value)?;
 
     Some((
         set_addr,
         sup_addr,
+        power_addr,
         set_sym.name.clone(),
         sup_sym.name.clone(),
+        power_sym.name.clone(),
         set_abi,
         sup_abi,
     ))
@@ -229,20 +263,30 @@ pub fn locate() -> io::Result<GuiTarget> {
     let data = std::fs::read(&lib_path)?;
     let elf = Elf::parse(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let maps = read_maps(pid)?;
-    let (set_brightness, get_support, set_name, support_name, set_abi, sup_abi) =
-        resolve_symbols(&maps, &elf, &lib_path).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "SurfaceComposerClient symbols not found",
-            )
-        })?;
+    let (
+        set_brightness,
+        get_support,
+        set_power_mode,
+        set_name,
+        support_name,
+        power_name,
+        set_abi,
+        sup_abi,
+    ) = resolve_symbols(&maps, &elf, &lib_path).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "SurfaceComposerClient symbols not found",
+        )
+    })?;
     Ok(GuiTarget {
         pid,
         lib_path,
         set_brightness,
         get_support,
+        set_power_mode,
         set_name,
         support_name,
+        power_name,
         abi_mode: set_abi.mode_code(),
         support_abi: sup_abi.mode_code(),
         struct_offset: set_abi.struct_offset(),
@@ -380,10 +424,24 @@ fn inject(
 
             let lut = build_brightness_lut(backlight.max);
             let _ = poke_bytes(tid, state_page + LUT as u64, &lut);
+
+            let _ = poke_bytes(tid, code_page + RET_POWER as u64, &(target.set_power_mode + 4).to_le_bytes());
+            let orig_power_word = peek32(tid, target.set_power_mode).unwrap_or(0);
+            if (orig_power_word & 0xfc00_0000) != B_OPCODE && orig_power_word != 0 {
+                let _ = poke32(tid, code_page + DISPLACED_POWER as u64, orig_power_word);
+            }
+            if let Some(branch_power) = encode_branch(target.set_power_mode, code_page + STUB_POWER as u64) {
+                if (orig_power_word & 0xfc00_0000) != B_OPCODE {
+                    let _ = poke32(tid, target.set_power_mode, branch_power);
+                }
+            }
         }
 
         let support_calls = peek32(tid, state_page + COUNTA as u64).unwrap_or(0);
         let set_calls = peek32(tid, state_page + COUNTB as u64).unwrap_or(0);
+        let power_calls = peek32(tid, state_page + COUNT_POWER as u64).unwrap_or(0);
+        let power_clamped = peek32(tid, state_page + COUNT_POWER_CLAMPED as u64).unwrap_or(0);
+        let last_power = peek32(tid, state_page + LAST_POWER_MODE as u64).unwrap_or(0);
         let last_val = peek32(tid, state_page + 0x0c).unwrap_or(0);
         let wresult = peek32(tid, state_page + WRESULT as u64).unwrap_or(0);
         let abi_mode = peek32(tid, state_page + ABI_MODE as u64).unwrap_or(0);
@@ -391,8 +449,8 @@ fn inject(
         let struct_offset = peek32(tid, state_page + STRUCT_OFFSET as u64).unwrap_or(0x10);
         let raw_float = f32::from_bits(peek32(tid, state_page + 0x030).unwrap_or(0));
         log_d(&format!(
-            "[GuiHook] system_server already patched (entry {:#x} -> {:#x}, state={:#x}): support_calls={} set_calls={} raw_float={:.4} last_val={} wresult={} (abi_mode={}, support_abi={}, struct_offset={:#x})",
-            target.get_support, code_page, state_page, support_calls, set_calls, raw_float, last_val, wresult, abi_mode, support_abi, struct_offset
+            "[GuiHook] system_server already patched (entry {:#x} -> {:#x}, state={:#x}): support_calls={} set_calls={} power_calls={} clamped_suspend={} last_power={} raw_float={:.4} last_val={} wresult={} (abi_mode={}, support_abi={}, struct_offset={:#x})",
+            target.get_support, code_page, state_page, support_calls, set_calls, power_calls, power_clamped, last_power, raw_float, last_val, wresult, abi_mode, support_abi, struct_offset
         ));
         return Ok(InstallReport {
             pid: target.pid,
@@ -471,23 +529,33 @@ fn inject(
         return Err(io::Error::new(io::ErrorKind::Other, "dptr write failed"));
     }
 
+    let orig_power_word = peek32(tid, target.set_power_mode).unwrap_or(0);
+    if (orig_power_word & 0xfc00_0000) != B_OPCODE && orig_power_word != 0 {
+        let _ = poke32(tid, code_page + DISPLACED_POWER as u64, orig_power_word);
+    }
+    let _ = poke_bytes(tid, code_page + RET_POWER as u64, &(target.set_power_mode + 4).to_le_bytes());
+
     let branch_support = encode_branch(target.get_support, code_page + STUB_SUPPORT as u64)
         .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "support stub out of reach"))?;
     let branch_set = encode_branch(target.set_brightness, code_page + STUB_SET as u64)
         .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "set stub out of reach"))?;
+    let branch_power = encode_branch(target.set_power_mode, code_page + STUB_POWER as u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "power stub out of reach"))?;
 
     if !poke32(tid, target.get_support, branch_support)
         || !poke32(tid, target.set_brightness, branch_set)
+        || !poke32(tid, target.set_power_mode, branch_power)
     {
         return Err(io::Error::new(io::ErrorKind::Other, "entry point patch failed"));
     }
 
     log_d(&format!(
-        "[GuiHook] patched system_server pid {} ({}): support={:#x} set={:#x} code={:#x} state={:#x} fd={} range={}..{} (abi_mode={}, support_abi={})",
+        "[GuiHook] patched system_server pid {} ({}): support={:#x} set={:#x} power={:#x} code={:#x} state={:#x} fd={} range={}..{} (abi_mode={}, support_abi={})",
         target.pid,
         target.lib_path,
         target.get_support,
         target.set_brightness,
+        target.set_power_mode,
         code_page,
         state_page,
         fd,
@@ -534,17 +602,34 @@ mod tests {
 
     #[test]
     fn gui_payload_layout_matches() {
-        assert_eq!(PAYLOAD.len(), 1032);
+        assert_eq!(PAYLOAD.len(), 1616);
         assert_eq!(STUB_SUPPORT, 0x000);
         assert_eq!(STUB_SET, 0x200);
         assert_eq!(DPTR, 0x400);
+        assert_eq!(STUB_POWER, 0x600);
+        assert_eq!(DISPLACED_POWER, 0x638);
+        assert_eq!(RET_POWER, 0x648);
         assert_eq!(COUNTA, 0x01c);
         assert_eq!(COUNTB, 0x020);
         assert_eq!(ABI_MODE, 0x024);
         assert_eq!(SUPPORT_ABI, 0x028);
         assert_eq!(STRUCT_OFFSET, 0x02c);
+        assert_eq!(COUNT_POWER, 0x034);
+        assert_eq!(LAST_POWER_MODE, 0x038);
+        assert_eq!(COUNT_POWER_CLAMPED, 0x03c);
         assert_eq!(LUT, 0x200);
         assert_eq!(LUT_LEN, 256 * 4);
+    }
+
+    #[test]
+    fn score_set_power_mode_variants() {
+        let sym1 = "_ZN7android21SurfaceComposerClient19setDisplayPowerModeERKNS_2spINS_7IBinderEEEi";
+        let score1 = score_set_power_mode(sym1).expect("should match SurfaceComposerClient");
+        assert_eq!(score1, 90);
+
+        let sym2 = "_ZN7android3gui17BpSurfaceComposer12setPowerModeERKNS_2spINS_7IBinderEEEi";
+        let score2 = score_set_power_mode(sym2).expect("should match BpSurfaceComposer");
+        assert_eq!(score2, 80);
     }
 
     #[test]

@@ -76,7 +76,7 @@ echo "hwc payload: $size bytes"
 cp "$OUT/gui_payload.bin" asm/gui_payload.bin
 
 gui_size=$(stat -c %s asm/gui_payload.bin)
-if [ "$gui_size" -ne 1032 ]; then
+if [ "$gui_size" -ne 1616 ]; then
     echo "unexpected gui payload size: $gui_size" >&2
     exit 1
 fi
@@ -88,6 +88,9 @@ fi
     echo "//   0x000  stub A - getDisplayBrightnessSupport replacement"
     echo "//   0x200  stub B - setDisplayBrightness replacement"
     echo "//   0x400  dptr   - state page address, patched at install time"
+    echo "//   0x600  stub C - setDisplayPowerMode replacement / clamp"
+    echo "//   0x638  displaced_power_inst - original displaced instruction"
+    echo "//   0x648  ret_power_mode - return address to setDisplayPowerMode + 4"
     echo ""
     echo "pub const PAYLOAD: &[u8] = &["
     python3 - "$OUT/gui_payload.bin" <<'PY'
@@ -105,6 +108,12 @@ PY
     echo "pub const STUB_SET: usize = 0x200;"
     echo "/// Offset of the pointer to the state page."
     echo "pub const DPTR: usize = 0x400;"
+    echo "/// Offset of the setDisplayPowerMode replacement."
+    echo "pub const STUB_POWER: usize = 0x600;"
+    echo "/// Offset of the displaced setDisplayPowerMode prologue instruction."
+    echo "pub const DISPLACED_POWER: usize = 0x638;"
+    echo "/// Offset of the setDisplayPowerMode return pointer."
+    echo "pub const RET_POWER: usize = 0x648;"
     echo ""
     echo "/// Offset of the state struct in the state page."
     echo "pub const STATE: usize = 0x000;"
@@ -124,6 +133,14 @@ PY
     echo "pub const SUPPORT_ABI: usize = 0x028;"
     echo "/// Offset of the brightness field inside the struct (default 0x10)."
     echo "pub const STRUCT_OFFSET: usize = 0x02c;"
+    echo "/// Offset of the raw candidate float recorded for diagnostics."
+    echo "pub const RAW_FLOAT: usize = 0x030;"
+    echo "/// Offset of the setDisplayPowerMode call counter in the state page."
+    echo "pub const COUNT_POWER: usize = 0x034;"
+    echo "/// Offset of the last seen raw power mode in the state page."
+    echo "pub const LAST_POWER_MODE: usize = 0x038;"
+    echo "/// Offset of the count of DOZE_SUSPEND clamped to DOZE in the state page."
+    echo "pub const COUNT_POWER_CLAMPED: usize = 0x03c;"
     echo "/// Offset of the backlight path buffer in the state page."
     echo "pub const PATHBUF: usize = 0x100;"
     echo "/// Offset of the dynamic perceptual curve LUT (256 f32 entries) in the state page."

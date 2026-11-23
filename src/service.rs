@@ -58,24 +58,30 @@ impl Inner {
     /// Read the screen state, preferring the framework's live
     /// `debug.tracing.screen_state` property if set, otherwise the tracked atomic.
     /// Note: if `debug.tracing.screen_state` reports SCREEN_STATE_DOZE_SUSPEND (4),
-    /// we coerce it to SCREEN_STATE_DOZE (3) because this panel does not support DOZE_SUSPEND.
+    /// we actively clamp it on the system property to SCREEN_STATE_DOZE (3) and coerce it
+    /// in memory because this panel does not support DOZE_SUSPEND.
     pub fn current_screen_state(&self) -> i32 {
-        if let Some(mut prop_state) = crate::properties::get_prop_int("debug.tracing.screen_state") {
+        if let Some(prop_state) = crate::properties::get_prop_int("debug.tracing.screen_state") {
             if (crate::constants::SCREEN_STATE_OFF..=crate::constants::SCREEN_STATE_DOZE_SUSPEND)
                 .contains(&prop_state)
             {
-                if prop_state == crate::constants::SCREEN_STATE_DOZE_SUSPEND {
-                    prop_state = crate::constants::SCREEN_STATE_DOZE;
-                }
+                let effective_state = if prop_state == crate::constants::SCREEN_STATE_DOZE_SUSPEND {
+                    crate::properties::set_prop("debug.tracing.screen_state", "3");
+                    crate::constants::SCREEN_STATE_DOZE
+                } else {
+                    prop_state
+                };
                 let current = self.screen_state.load(Ordering::SeqCst);
-                if current != prop_state {
-                    self.screen_state.store(prop_state, Ordering::SeqCst);
+                if current != effective_state {
+                    self.screen_state.store(effective_state, Ordering::SeqCst);
                 }
-                return prop_state;
+                return effective_state;
             }
         }
         let current = self.screen_state.load(Ordering::SeqCst);
         if current == crate::constants::SCREEN_STATE_DOZE_SUSPEND {
+            crate::properties::set_prop("debug.tracing.screen_state", "3");
+            self.screen_state.store(crate::constants::SCREEN_STATE_DOZE, Ordering::SeqCst);
             crate::constants::SCREEN_STATE_DOZE
         } else {
             current
@@ -95,6 +101,13 @@ impl Inner {
         state == crate::constants::SCREEN_STATE_DOZE
             || state == crate::constants::SCREEN_STATE_DOZE_SUSPEND
             || state == crate::constants::SCREEN_STATE_OFF_AOD
+    }
+
+    /// Ensure the panel backlight is holding the doze floor (hw_min) rather than 0.
+    pub fn ensure_doze_level(&self, dbg: bool) {
+        if self.is_doze_or_aod() {
+            self.write_sysfs(self.hw_min, dbg);
+        }
     }
 
     /// The level to write when the panel is being turned off.
@@ -120,6 +133,7 @@ impl Inner {
     /// that was requested, as a real change the driver cannot skip.
     pub fn apply_screen_state(&self, mut state: i32, dbg: bool) {
         if state == crate::constants::SCREEN_STATE_DOZE_SUSPEND {
+            crate::properties::set_prop("debug.tracing.screen_state", "3");
             state = crate::constants::SCREEN_STATE_DOZE;
         }
         let prev = self.screen_state.swap(state, Ordering::SeqCst);
@@ -539,6 +553,23 @@ impl IDisplayPanelFeature for PanelService {
             return Ok(0);
         }
 
+        if feature == feature::PANEL_BLANK {
+            // If the screen is dozing (AOD), refuse blanking requests to prevent blinking
+            if val == 1 && self.inner.is_doze_or_aod() {
+                if dbg {
+                    log_d("[PanelService] PANEL_BLANK refused because display is in DOZE/AOD");
+                }
+                return Ok(0);
+            }
+            if val == 1 {
+                self.inner.apply_screen_state(crate::constants::SCREEN_STATE_OFF, dbg);
+            } else if val == 0 {
+                self.inner.apply_screen_state(crate::constants::SCREEN_STATE_ON, dbg);
+            }
+            self.inner.store.set(display, feature, &Value::Int(val));
+            return Ok(0);
+        }
+
         let value = if feature_values.len() == 1 {
             Value::Int(feature_values[0])
         } else {
@@ -758,5 +789,49 @@ mod tests {
         service.r#setDisplayPanelFeatureValue(feature::AOD, &[0]).unwrap();
         assert_eq!(service.r#getDisplayPanelFeatureValue(feature::AOD, &mut values).unwrap(), 0);
         assert_eq!(values, vec![0]);
+    }
+
+    #[test]
+    fn panel_blank_refused_during_doze() {
+        let range = Arc::new(RwLock::new(BrightnessRange::new(222, 8191)));
+        let (service, inner) = PanelService::new(1, 511, range, None);
+
+        // Put screen in DOZE
+        inner.apply_screen_state(crate::constants::SCREEN_STATE_DOZE, false);
+        assert!(inner.is_doze_or_aod());
+
+        // Blanking request should be refused
+        assert_eq!(
+            service
+                .r#setDisplayPanelFeatureValue(feature::PANEL_BLANK, &[1])
+                .unwrap(),
+            0
+        );
+        assert_eq!(inner.screen_state.load(Ordering::SeqCst), crate::constants::SCREEN_STATE_DOZE);
+        assert!(inner.is_doze_or_aod());
+        assert!(!inner.is_screen_off());
+
+        // If not in doze, blanking is accepted
+        inner.apply_screen_state(crate::constants::SCREEN_STATE_ON, false);
+        assert!(!inner.is_doze_or_aod());
+        assert_eq!(
+            service
+                .r#setDisplayPanelFeatureValue(feature::PANEL_BLANK, &[1])
+                .unwrap(),
+            0
+        );
+        assert_eq!(inner.screen_state.load(Ordering::SeqCst), crate::constants::SCREEN_STATE_OFF);
+        assert!(inner.is_screen_off());
+    }
+
+    #[test]
+    fn doze_suspend_coerced_to_doze() {
+        let range = Arc::new(RwLock::new(BrightnessRange::new(222, 8191)));
+        let (_service, inner) = PanelService::new(1, 511, range, None);
+
+        inner.apply_screen_state(crate::constants::SCREEN_STATE_DOZE_SUSPEND, false);
+        assert_eq!(inner.screen_state.load(Ordering::SeqCst), crate::constants::SCREEN_STATE_DOZE);
+        assert!(inner.is_doze_or_aod());
+        assert_eq!(inner.off_level(), 1);
     }
 }

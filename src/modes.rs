@@ -102,7 +102,7 @@ pub fn run() {
         }
     };
 
-    let (service, _inner) = PanelService::new(hw_min, hw_max, Arc::clone(&range_arc), file_fd);
+    let (service, inner) = PanelService::new(hw_min, hw_max, Arc::clone(&range_arc), file_fd);
 
     if let Err(err) = service.register() {
         log_e(&format!(
@@ -112,6 +112,25 @@ pub fn run() {
         std::process::exit(1);
     }
     log_d(&format!("[DisplayAdaptor] Registered {}", SERVICE_NAME));
+
+    // Active DOZE_SUSPEND refusal watchdog.
+    // Continuously clamps debug.tracing.screen_state to DOZE if the framework attempts
+    // to revert to DOZE_SUSPEND (4), eliminating the 1s oscillation loop.
+    let inner_watchdog = Arc::clone(&inner);
+    std::thread::spawn(move || {
+        loop {
+            if let Some(prop) = crate::properties::get_prop_int("debug.tracing.screen_state") {
+                if prop == crate::constants::SCREEN_STATE_DOZE_SUSPEND {
+                    crate::properties::set_prop("debug.tracing.screen_state", "3");
+                    inner_watchdog
+                        .screen_state
+                        .store(crate::constants::SCREEN_STATE_DOZE, std::sync::atomic::Ordering::SeqCst);
+                    inner_watchdog.ensure_doze_level(false);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
 
     // Inject brightness interceptor into system_server (libgui.so). The target
     // process writes the panel node directly, eliminating the need for property listeners.

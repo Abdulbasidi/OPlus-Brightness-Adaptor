@@ -57,6 +57,7 @@ pub mod feature {
     pub const REG: i32 = 0x15;
     pub const DIMLAY_HBM: i32 = 0x16;
     pub const DIMLAYER_BL_EN: i32 = 0x17;
+    pub const PANEL_BLANK: i32 = 0x18;
     pub const SPR: i32 = 0x19;
     pub const ROUND_CORNER: i32 = 0x1a;
     pub const DOC: i32 = 0x1b;
@@ -112,6 +113,7 @@ pub fn feature_to_filename(feature: i32) -> Option<&'static str> {
         feature::REG => Some("reg"),
         feature::DIMLAY_HBM => Some("dimlayer_hbm"),
         feature::DIMLAYER_BL_EN => Some("dimlayer_bl_en"),
+        feature::PANEL_BLANK => Some("notify_panel_blank"),
         feature::SPR => Some("spr"),
         feature::ROUND_CORNER => Some("roundcorner"),
         feature::DOC => Some("doc"),

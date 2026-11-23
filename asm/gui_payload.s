@@ -187,3 +187,47 @@ stubB:
     .balign 0x400
 dptr:
     .quad    0
+
+    .balign 0x200
+stubC:
+    // ---- stub C: SurfaceComposerClient::setDisplayPowerMode filter ----
+    // Inputs:
+    //   x0 = const sp<IBinder>& displayToken
+    //   w1 = int mode
+    adr     x16, dptr
+    ldr     x16, [x16]              // state page address
+    cbz     x16, .Lskip_power_stats
+
+    // Update call counter countC at state_page + 0x034
+    ldr     w17, [x16, #0x034]
+    add     w17, w17, #1
+    str     w17, [x16, #0x034]
+
+    // Record last raw power mode at state_page + 0x038
+    str     w1, [x16, #0x038]
+
+.Lskip_power_stats:
+    // Refuse HAL_POWER_MODE_DOZE_SUSPEND (3) -> force HAL_POWER_MODE_DOZE (1)
+    cmp     w1, #3
+    b.ne    .Lexec_displaced_power
+
+    mov     w1, #1                  // Clamp to DOZE
+
+    // If state_page is available, update clamped count at state_page + 0x03c
+    cbz     x16, .Lexec_displaced_power
+    ldr     w17, [x16, #0x03c]
+    add     w17, w17, #1
+    str     w17, [x16, #0x03c]
+
+.Lexec_displaced_power:
+displaced_power_inst:
+    sub     sp, sp, #0x50
+
+    adr     x16, ret_power_mode
+    ldr     x16, [x16]
+    br      x16
+
+    .balign 8
+ret_power_mode:
+    .quad   0
+
