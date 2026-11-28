@@ -99,6 +99,46 @@ pub(crate) fn read_bool_prop(keys: &[&str], default: bool) -> bool {
     default
 }
 
+pub(crate) fn colormode_bridge_enabled() -> bool {
+    read_bool_prop(
+        &[crate::paths::vendor_colormode_bridge(), crate::paths::persist_colormode_bridge()],
+        true,
+    )
+}
+
+pub(crate) fn colormode_target(mode: i32) -> Option<i32> {
+    let (keys, default) = match mode {
+        301 | 302 => (
+            [
+                crate::paths::vendor_colormode_standard(),
+                crate::paths::persist_colormode_standard(),
+            ],
+            15,
+        ),
+        303 => (
+            [
+                crate::paths::vendor_colormode_natural(),
+                crate::paths::persist_colormode_natural(),
+            ],
+            16,
+        ),
+        307 => (
+            [
+                crate::paths::vendor_colormode_vivid(),
+                crate::paths::persist_colormode_vivid(),
+            ],
+            17,
+        ),
+        _ => return None,
+    };
+    Some(
+        keys.iter()
+            .filter_map(|key| get_prop_int(key))
+            .find(|&v| v > 0)
+            .unwrap_or(default),
+    )
+}
+
 pub(crate) fn aod_support() -> bool {
     read_bool_prop(
         &[crate::paths::vendor_aod_support(), crate::paths::persist_aod_support()],

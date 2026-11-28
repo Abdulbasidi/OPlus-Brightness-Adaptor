@@ -225,3 +225,11 @@ adb shell 'service call vendor.oplus.hardware.displaypanelfeature.IDisplayPanelF
 ### Debug gate
 
 `persist.vendor.rianixia.debug` is checked first, then `persist.sys.rianixia.debug`. Value `1` or `true` enables debug logs and the `--selftest`, `--gui-hook`, and `--hook-only` arguments. Everything else leaves them off.
+
+### Colour mode bridge
+
+Settings writes AOSP `display_color_mode` values: `301` Standard, `303` Natural, and `307` Vivid. The OPlus colour path watches `oplus_customize_color_mode` instead. The HAL mirrors the value every two seconds so `OplusFeatureColorMode` calls `PictureQuality.oplusSetMode()` and the MTK PQ HAL.
+
+The vendor tree must declare `oplus.software.display.colormode_support` and `oplus.software.display.mtkcolormode_support` in `oplus.product.display_features.xml`. Without the MTK flag, `OplusFeatureColorMode` uses its non-MTK path and crashes on the colour-management modes.
+
+The three target values can be changed with `colormode_standard`, `colormode_natural`, and `colormode_vivid`. Set `colormode_bridge=0` to stop the mirror.

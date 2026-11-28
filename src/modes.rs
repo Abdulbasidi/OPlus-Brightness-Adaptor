@@ -127,6 +127,43 @@ pub fn run() {
         doze_inner.enforce_doze_brightness(dbg);
     });
 
+    // AOSP Settings writes display_color_mode. OPlus color tuning watches
+    // oplus_customize_color_mode. Mirror the mode so the OPlus PQ path runs.
+    std::thread::spawn(move || {
+        let mut last_mode = -1;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if !crate::properties::colormode_bridge_enabled() {
+                continue;
+            }
+            let Ok(output) = std::process::Command::new("/system/bin/settings")
+                .args(["get", "system", "display_color_mode"])
+                .output()
+            else {
+                continue;
+            };
+            let mode = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<i32>()
+                .unwrap_or(-1);
+            if mode == last_mode {
+                continue;
+            }
+            last_mode = mode;
+            if let Some(target) = crate::properties::colormode_target(mode) {
+                let _ = std::process::Command::new("/system/bin/settings")
+                    .args(["put", "secure", "oplus_customize_color_mode", &target.to_string()])
+                    .status();
+                if dbg {
+                    log_d(&format!(
+                        "[ColorModeBridge] display_color_mode={} -> oplus_customize_color_mode={}",
+                        mode, target
+                    ));
+                }
+            }
+        }
+    });
+
     // Inject brightness interceptor into system_server (libgui.so) without scanning /proc
     // during early HAL startup. system_server's PID is captured from Binder IPC first, with
     // a capped post-boot fallback only if no Binder call arrives.

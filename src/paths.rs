@@ -21,6 +21,16 @@ pub(crate) fn persist_obright_node() -> &'static str { "persist.sys.rianixia.obr
 pub(crate) fn persist_hw_min() -> &'static str { "persist.sys.rianixia.hw_min" }
 pub(crate) fn persist_hw_max() -> &'static str { "persist.sys.rianixia.hw_max" }
 
+// AOSP display_color_mode -> OPlus oplus_customize_color_mode bridge.
+pub(crate) fn vendor_colormode_bridge() -> &'static str { "persist.vendor.rianixia.colormode_bridge" }
+pub(crate) fn persist_colormode_bridge() -> &'static str { "persist.sys.rianixia.colormode_bridge" }
+pub(crate) fn vendor_colormode_standard() -> &'static str { "persist.vendor.rianixia.colormode_standard" }
+pub(crate) fn persist_colormode_standard() -> &'static str { "persist.sys.rianixia.colormode_standard" }
+pub(crate) fn vendor_colormode_natural() -> &'static str { "persist.vendor.rianixia.colormode_natural" }
+pub(crate) fn persist_colormode_natural() -> &'static str { "persist.sys.rianixia.colormode_natural" }
+pub(crate) fn vendor_colormode_vivid() -> &'static str { "persist.vendor.rianixia.colormode_vivid" }
+pub(crate) fn persist_colormode_vivid() -> &'static str { "persist.sys.rianixia.colormode_vivid" }
+
 // Raw backlight level (1..max_hw_brightness) to hold while the panel is in
 // DOZE / AOD. Unset means the panel minimum (hw_min).
 pub(crate) fn vendor_doze_brightness() -> &'static str { "persist.vendor.rianixia.doze_brightness" }
