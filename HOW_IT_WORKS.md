@@ -158,3 +158,50 @@ Similarly, screen wake state-transition intermediate pulses are calculated dynam
 $$\text{state\_change\_level} = \max\left(2, \text{round}\left(hw\_max \times \frac{10.0}{511.0}\right)\right)$$
 
 yielding `10` on 511 and `80` on 4096.
+
+## Configuration reference
+
+The README keeps this short. This section holds the exact behavior for people who need it.
+
+### File context
+
+For repackers that read `config/vendor_file_contexts`, add:
+
+```text
+/vendor/bin/hw/vendor\.xia\.display\.adaptor-V7@1\.1-service    u:object_r:mtk_hal_light_exec:s0
+```
+
+The binary needs `0755`. The init rc and VINTF manifest need `0644`.
+
+### Brightness overrides
+
+`obright_min` and `obright_max` override the values read from `min_brightness` and `max_hw_brightness` or `max_brightness`. They are read at service start, so restart `xia.display.adaptor` after changing them.
+
+`obright_min` also sets the low end of the injected lookup table as `obright_min / obright_max`. Without this, the vendor OOS brightness table can keep the panel around 160 to 280 even when `obright_min=10`.
+
+`doze_brightness` is a raw backlight level used while the panel is in DOZE or AOD. Unset means the panel minimum. A watchdog reapplies it every 100 ms, so DisplayPowerController writes do not override it.
+
+### AOD switches
+
+SystemUI reads feature 217 from this HAL at startup. The HAL builds that value from the AOD properties:
+
+| Property | Bit | Effect |
+|---|---|---|
+| `aod_support` | all | `0` returns `0x00` and the AOD getter returns 0 |
+| `aod_doze_only` | 1 | `1` sets `gotoDozeWithOff=false`, DOZE only |
+| smooth transition | 2 | always set when `aod_support` is `1` |
+| `aod_panoramic_support` | 4 | `0` clears bit 4 and bit 8 |
+| `aod_all_day_support` | 8 | `0` clears bit 8 |
+| `aod_panoramic_all_day_support` | 8 | `0` clears bit 8 |
+
+With no properties set, the reply is `0x0f`. SystemUI will not clear a secure key already set to `1`, so reboot or delete `oplus_keyguard_panoramic_aod_support` and `oplus_keyguard_panoramic_aod_all_day_support` after a change.
+
+Check the reply with:
+
+```bash
+adb shell 'service call vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature/default 1 i32 217 i32 1 i32 0'
+```
+
+### Debug gate
+
+`persist.vendor.rianixia.debug` is checked first, then `persist.sys.rianixia.debug`. Value `1` or `true` enables debug logs and the `--selftest`, `--gui-hook`, and `--hook-only` arguments. Everything else leaves them off.
