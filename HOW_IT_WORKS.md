@@ -8,7 +8,7 @@ This document details the internal architecture, failure modes on ported MediaTe
 
 On stock OxygenOS and ColorOS devices running native hardware, screen brightness is routed through a proprietary path rather than standard AOSP channels:
 
-1. **Framework Calculation:** `DisplayPowerController` maps the user slider integer (`222` to `8191`) into a perceptual float $s_0 \in [0.0, 1.0]$.
+1. **Framework Calculation:** `DisplayPowerController` maps the user slider integer (`222` to `8191`) into a perceptual float between `0.0` and `1.0`, called `s0`.
 2. **Forced SurfaceControl Dispatch:** In standard Android, `LocalDisplayDevice` checks if the Hardware Composer supports brightness. If not, it falls back to `LightsService` (`LogicalLight.setBrightness`). On OPlus, `mForceSurfaceControl` is hardcoded to `true` inside `services.jar`. Brightness dispatch routes exclusively via `SurfaceControl.setDisplayBrightness`. The standard Light HAL fallback remains unexecuted.
 3. **SurfaceFlinger Forwarding:** SurfaceFlinger forwards the transaction via `ISurfaceComposer::setDisplayBrightness` to the Hardware Composer HAL (`HWC2::Display::setDisplayBrightness`).
 4. **Native Vendor HWC Execution:** Stock OPlus HWC (`hwcomposer.mtk_common.so` or `hwcomposer.qcom.so`) contains an internal `LedDevice` linking to `/sys/class/leds/lcd-backlight/brightness` and `PanelChaplin::PanelChaplinWrapper`. When SurfaceFlinger delivers the float, HWC writes directly to the kernel sysfs node.
@@ -97,34 +97,51 @@ Different display panels vary widely in their hardware dynamic range:
 
 ### The Double-Compounding Problem
 
-The Android framework's `DisplayPowerController` already converts the linear slider into a non-linear perceptual float ($s_0$):
-- At 50% slider, $s_0 \approx 0.1004$.
-- At manual maximum, $s_0 \approx 0.4999$ (reserving $0.50$ to $1.00$ for outdoor Sunlight HBM).
+`DisplayPowerController` already turns the linear slider into a non-linear float called `s0`:
 
-If an external HAL applies an additional gamma exponent (e.g. $\gamma = 1.8$) on top of this float for a 511-count panel:
-$$0.1004^{1.8} = 0.0157 \implies 0.0157 \times 511 \approx 8 \text{ counts}$$
-This compounds the curve twice, making indoor brightness excessively dim.
+- At 50% slider, `s0` is about `0.1004`.
+- At manual maximum, `s0` is about `0.4999`. The range `0.50` to `1.00` is kept for Sunlight HBM.
 
-However, pure linear scaling on a 4096-count panel causes the expanded dynamic range to ramp up too quickly:
-$$0.2508 \times 4095 \approx 1027 \text{ counts} \ (>500 \text{ nits indoors at 35\% slider})$$
+If an external HAL applies another gamma of `1.8` on top of that float on a 511-count panel:
 
-### The Continuous Auto-Gamma Formulation
+```text
+0.1004 ^ 1.8 = 0.0157
+0.0157 * 511 = about 8 counts
+```
 
-The adaptor automatically detects the panel hardware bit depth from `max_brightness` and calculates the gamma exponent:
+The curve is applied twice, so indoor brightness becomes too dim.
 
-$$\text{bits} = \log_2(hw\_max)$$
-$$\gamma = \begin{cases} 1.00 & \text{if } \text{bits} \le 9.0 \ (hw\_max \le 511) \\ \text{clamp}(1.0 + (\text{bits} - 9.0) \times 0.17, 1.0, 1.8) & \text{if } \text{bits} > 9.0 \end{cases}$$
+Pure linear scaling on a 4096-count panel ramps too fast:
 
-- **$hw\_max \le 511$ (9-bit):** $\gamma = 1.00$ (linear passthrough preserves the framework calibration).
-- **$hw\_max = 1023$ (10-bit):** $\gamma = 1.17$
-- **$hw\_max = 2047$ (11-bit):** $\gamma = 1.34$
-- **$hw\_max = 4096$ (12-bit):** $\gamma = 1.51$ (softens the wide range and prevents mid-range blowout).
+```text
+0.2508 * 4095 = about 1027 counts
+```
+
+At 35% slider that is above 500 nits indoors.
+
+### The Auto-Gamma Formula
+
+The adaptor reads `max_brightness` to get the panel bit depth, then picks the gamma:
+
+```text
+bits = log2(hw_max)
+
+if hw_max <= 511:  gamma = 1.00
+if hw_max > 511:   gamma = clamp(1.0 + (bits - 9.0) * 0.17, 1.0, 1.8)
+```
+
+- `hw_max = 511`: gamma `1.00`. The framework curve is preserved.
+- `hw_max = 1023`: gamma `1.17`.
+- `hw_max = 2047`: gamma `1.34`.
+- `hw_max = 4096`: gamma `1.51`. This softens the wide range and avoids a mid-range jump.
 
 ### 256-Entry Float Lookup Table (LUT)
 
 Floating-point library functions (`powf`, `log2`) cannot be linked inside the raw in-process assembly stub. During initialization, the adaptor precalculates a 256-entry float lookup table in the shared state page:
 
-$$\text{lut}[i] = \left(\frac{i}{255.0}\right)^\gamma$$
+```text
+lut[i] = (i / 255.0) ^ gamma
+```
 
 The AArch64 stub uses piecewise-linear interpolation between adjacent table entries in twelve machine instructions:
 
@@ -136,28 +153,32 @@ fcvtzs w13, s2               // index i = floor(s2)
 // calculate fractional part and interpolate via fmadd
 ```
 
-This guarantees branchless, exact curve calculation with zero external library dependencies.
+This keeps the curve calculation branchless and avoids external library calls.
 
 ### Dynamic Minimum Luminescence Floor
 
-Display drivers require a minimum conduction threshold before the backlight or emitter emits visible light. On standard 511-step AMOLED panels, hardware level 5 ($\approx 0.98\%$) represents the baseline visible floor. On 12-bit 4096-step IPS hardware backlights, writing 10 or below drops below the LED driver's conduction threshold, shutting off the backlight completely.
+Display drivers need a minimum conduction threshold before the backlight or emitter emits visible light. On standard 511-step AMOLED panels, hardware level 5, about `0.98%`, is the baseline visible floor. On 12-bit 4096-step IPS hardware backlights, writing 10 or below drops below the LED driver's conduction threshold and shuts off the backlight.
 
-The adaptor dynamically predicts the visible hardware floor proportionally from the baseline:
+The adaptor predicts the visible hardware floor from the baseline:
 
-$$\text{effective\_min} = \max\left(hw\_min, \text{round}\left(hw\_max \times \frac{5.0}{511.0}\right)\right)$$
+```text
+effective_min = max(hw_min, round(hw_max * 5.0 / 511.0))
+```
 
-- **$hw\_max = 511$ (AMOLED):** $\text{effective\_min} = 5$
-- **$hw\_max = 1023$ (10-bit):** $\text{effective\_min} = 10$
-- **$hw\_max = 2047$ (11-bit):** $\text{effective\_min} = 20$
-- **$hw\_max = 4096$ (IPS Backlight):** $\text{effective\_min} = 40$
+- `hw_max = 511` AMOLED: `effective_min = 5`
+- `hw_max = 1023` 10-bit: `effective_min = 10`
+- `hw_max = 2047` 11-bit: `effective_min = 20`
+- `hw_max = 4096` IPS backlight: `effective_min = 40`
 
-This prevents the screen from going pitch black when lowering brightness to minimum on 4096-step displays, while preserving the exact calibrated low-end response on 511-step panels.
+This keeps 4096-step displays from going fully dark at the lowest slider position. On 511-step panels it preserves the calibrated low-end response.
 
-Similarly, screen wake state-transition intermediate pulses are calculated dynamically:
+Screen wake state changes use a second intermediate level:
 
-$$\text{state\_change\_level} = \max\left(2, \text{round}\left(hw\_max \times \frac{10.0}{511.0}\right)\right)$$
+```text
+state_change_level = max(2, round(hw_max * 10.0 / 511.0))
+```
 
-yielding `10` on 511 and `80` on 4096.
+That gives `10` on 511-step panels and `80` on 4096-step panels.
 
 ## Configuration reference
 
@@ -168,7 +189,7 @@ The README keeps this short. This section holds the exact behavior for people wh
 For repackers that read `config/vendor_file_contexts`, add:
 
 ```text
-/vendor/bin/hw/vendor\.xia\.display\.adaptor-V7@1\.1-service    u:object_r:mtk_hal_light_exec:s0
+/vendor/bin/hw/vendor\.xia\.display\.adaptor-V7@1\.2-service    u:object_r:mtk_hal_light_exec:s0
 ```
 
 The binary needs `0755`. The init rc and VINTF manifest need `0644`.
