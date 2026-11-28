@@ -30,7 +30,7 @@ Stage the files into your unpacked vendor partition tree:
 ```text
 vendor/
 ├── bin/hw/
-│   └── vendor.xia.display.adaptor-VX@X.X-service      (mode: 0755)
+│   └── vendor.xia.display.adaptor-V7@1.0-service      (mode: 0755)
 └── etc/
     ├── init/
     │   └── init.xia.display.adaptor.rc                (mode: 0644)
@@ -50,7 +50,7 @@ Do not edit files inside `vendor/etc/selinux/` directly because partition repack
    ```
 2. **Filesystem Capabilities & Permissions:** In `config/vendor_fs_config`, ensure the binary is registered with executable permissions (`0755`):
    ```text
-   vendor/bin/hw/vendor.xia.display.adaptor-VX@X.X-service 0 2000 0755
+   vendor/bin/hw/vendor.xia.display.adaptor-V7@1.0-service 0 2000 0755
    vendor/etc/init/init.xia.display.adaptor.rc 0 0 0644
    vendor/etc/vintf/manifest/manifest_rianixia_displaypanelfeature_aidl.xml 0 0 0644
    ```
@@ -89,9 +89,17 @@ All obsolete multibrightness, tracing, and `custom.devmin`/`custom.devmax` prope
 
 | Property | Default | Values | Description |
 |---|---|---|---|
-| `persist.sys.rianixia.display-debug` | `false` | `true`, `false` | Enables verbose debug logging in Android logcat (`logcat -s DisplayAdaptor`). Disabled by default to minimize log spam. |
+| `persist.sys.rianixia.debug` | `false` | `1`, `true`, `0`, `false` | Shared debug gate: enables verbose debug logging in Android logcat (`logcat -s Xia-DisplayAdaptor`) and the `--selftest`, `--gui-hook`, `--hook-only` diagnostic arguments. Disabled when unset or `0`/`false`. `persist.vendor.rianixia.debug` is checked first and wins when set. |
 | `persist.sys.rianixia.obright_min` | *(unset)* | positive integer | Overrides the hardware minimum brightness read from `/sys/class/leds/lcd-backlight/min_brightness`. Read once at service start; when set (> 0) the sysfs node is never queried, in both the AIDL service and the HWC injection payload. |
 | `persist.sys.rianixia.obright_max` | *(unset)* | positive integer | Overrides the hardware maximum brightness read from `max_hw_brightness` / `max_brightness`. Read once at service start; when set (> 0) the sysfs nodes are never queried, in both the AIDL service and the HWC injection payload. |
+| `persist.sys.rianixia.doze_brightness` | *(unset = panel minimum)* | raw backlight `1..max_hw_brightness` | Backlight level held while the panel is in DOZE/AOD. Unset uses `hw_min`. Re-applied every 100 ms so DisplayPowerController writes cannot override it. |
+| `persist.sys.rianixia.aod_support` | `1` | `1`/`true`, `0`/`false` | Master AOD switch. `0` returns capability `0x00` for feature 217 and makes the AOD getter return 0. |
+| `persist.sys.rianixia.aod_doze_only` | `1` | `1`/`true`, `0`/`false` | Keeps bit 1 of feature 217 (`gotoDozeWithOff=false`, DOZE only). `0` clears it. |
+| `persist.sys.rianixia.aod_panoramic_support` | `1` | `1`/`true`, `0`/`false` | Controls bit 4 (`oplus_keyguard_panoramic_aod_support`). `0` also clears bit 8. |
+| `persist.sys.rianixia.aod_all_day_support` | `1` | `1`/`true`, `0`/`false` | Controls bit 8 (`oplus_keyguard_panoramic_aod_all_day_support`). |
+| `persist.sys.rianixia.aod_panoramic_all_day_support` | `1` | `1`/`true`, `0`/`false` | Independent second gate for bit 8; `0` clears panoramic all-day support. |
+
+Every `persist.sys.rianixia.*` property above also accepts a `persist.vendor.rianixia.*` variant, which is checked first and wins. This lets the HAL stay configurable under enforcing vendor SELinux.
 
 Use the obright overrides when a panel reports a range that does not match reality (for example a kernel node lying about `min_brightness`). The service must be restarted after setting them, since they are fetched only during initialization:
 
@@ -104,5 +112,58 @@ adb shell stop xia.display.adaptor && adb shell start xia.display.adaptor
 To enable debug logs on a running device:
 
 ```bash
-adb shell setprop persist.sys.rianixia.display-debug true
+adb shell setprop persist.sys.rianixia.debug 1
+```
+
+The vendor alias takes precedence; use it when the HAL runs under enforcing vendor SELinux:
+
+```bash
+adb shell setprop persist.vendor.rianixia.debug 1
+```
+
+Diagnostic arguments (`--selftest`, `--gui-hook`, `--hook-only`) are ignored unless this gate is enabled.
+
+### AOD capability switches
+
+Feature 217 returned by the HAL is computed from the switches above. With everything unset the reply is `0x0f` (bits 1|2|4|8), which is the original behavior.
+
+```bash
+# Keep AOD but disable panoramic/full-screen AOD (classic AOD entry reappears)
+adb shell setprop persist.sys.rianixia.aod_panoramic_support 0
+
+# Keep panoramic AOD but turn off all-day mode
+adb shell setprop persist.sys.rianixia.aod_all_day_support 0
+
+# Disable AOD capability completely
+adb shell setprop persist.sys.rianixia.aod_support 0
+```
+
+SystemUI reads feature 217 at startup, and `setPanoramicStatusForApplication()` refuses to overwrite an already-set `1`. After changing any AOD switch, either reboot or clear the secure keys first:
+
+```bash
+adb shell settings delete secure oplus_keyguard_panoramic_aod_support
+adb shell settings delete secure oplus_keyguard_panoramic_aod_all_day_support
+adb shell reboot
+```
+
+Verify with:
+
+```bash
+adb shell 'service call vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature/default 1 i32 217 i32 1 i32 0'
+```
+
+### Doze / AOD brightness
+
+```bash
+# panel minimum (default)
+adb shell setprop persist.vendor.rianixia.doze_brightness 1
+
+# ~8% of a 511-step panel
+adb shell setprop persist.vendor.rianixia.doze_brightness 40
+```
+
+The value is a raw backlight level, not a percentage. Read it back from the device with:
+
+```bash
+adb shell cat /sys/class/leds/lcd-backlight/brightness
 ```

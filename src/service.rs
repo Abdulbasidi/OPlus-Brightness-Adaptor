@@ -1,5 +1,6 @@
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use rsbinder::{BinderResult, Interface, SIBinder, Strong};
 
@@ -16,19 +17,91 @@ use crate::scaling::scale_brightness_curved;
 use crate::state::{FeatureStore, Value};
 use crate::writer::write_brightness;
 
+pub struct HookSignal {
+    last_probed_pid: AtomicI32,
+    system_server_pid: Mutex<i32>,
+    cv: Condvar,
+}
+
+impl HookSignal {
+    pub fn new() -> Self {
+        Self {
+            last_probed_pid: AtomicI32::new(0),
+            system_server_pid: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Capture `system_server`'s PID from Binder IPC so the supervisor never scans `/proc`.
+    pub fn offer_caller(&self, uid: u32, pid: i32) {
+        if uid != 1000 || pid <= 0 || pid == std::process::id() as i32 {
+            return;
+        }
+        if self.last_probed_pid.load(Ordering::Relaxed) == pid {
+            return;
+        }
+        self.last_probed_pid.store(pid, Ordering::Relaxed);
+        if crate::gui_hook::is_system_server_pid(pid) {
+            if let Ok(mut guard) = self.system_server_pid.lock() {
+                *guard = pid;
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    pub fn current_pid(&self) -> i32 {
+        self.system_server_pid.lock().map(|g| *g).unwrap_or(0)
+    }
+
+    pub fn clear_pid_if(&self, stale_pid: i32) {
+        if let Ok(mut guard) = self.system_server_pid.lock() {
+            if *guard == stale_pid {
+                *guard = 0;
+                self.last_probed_pid.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn wait_timeout(&self, dur: std::time::Duration) -> i32 {
+        if let Ok(guard) = self.system_server_pid.lock() {
+            if *guard > 0 {
+                return *guard;
+            }
+            let (guard, _) = self.cv.wait_timeout(guard, dur).unwrap_or_else(|e| e.into_inner());
+            return *guard;
+        }
+        std::thread::sleep(dur);
+        0
+    }
+}
+
 pub struct Inner {
     pub store: FeatureStore,
-    pub hw_min: i32,
-    pub hw_max: i32,
+    pub hw_min: AtomicI32,
+    pub hw_max: AtomicI32,
     pub range: Arc<RwLock<BrightnessRange>>,
     pub last_hw_val: Mutex<i32>,
     pub last_raw_val: AtomicI32,
     pub has_brightness: AtomicBool,
     pub screen_state: AtomicI32,
     pub sysfs_fd: Option<i32>,
+    pub persistence_path: Option<PathBuf>,
+    pub hook_signal: Arc<HookSignal>,
 }
 
 impl Inner {
+    pub fn hw_min(&self) -> i32 {
+        self.hw_min.load(Ordering::Relaxed)
+    }
+
+    pub fn hw_max(&self) -> i32 {
+        self.hw_max.load(Ordering::Relaxed)
+    }
+
+    pub fn update_hw_bounds(&self, min: i32, max: i32) {
+        self.hw_min.store(min, Ordering::Relaxed);
+        self.hw_max.store(max, Ordering::Relaxed);
+    }
     fn write_sysfs(&self, target_hw: i32, dbg: bool) {
         if let Some(fd) = self.sysfs_fd {
             if let Ok(mut last) = self.last_hw_val.lock() {
@@ -101,10 +174,38 @@ impl Inner {
             || state == crate::constants::SCREEN_STATE_OFF_AOD
     }
 
-    /// Ensure the panel backlight is holding the doze floor (hw_min) rather than 0.
+    /// Backlight level to hold while dozing. Defaults to the panel minimum;
+    /// `persist.vendor.rianixia.doze_brightness` (or the `persist.sys.` alias)
+    /// overrides it with a raw backlight value.
+    pub fn doze_level(&self) -> i32 {
+        crate::properties::read_doze_brightness()
+            .unwrap_or_else(|| self.hw_min())
+            .clamp(1, self.hw_max().max(1))
+    }
+
+    /// Re-apply the configured doze level while the panel is dozing. Called by
+    /// the low-frequency watchdog to win against any later framework write.
+    pub fn enforce_doze_brightness(&self, dbg: bool) {
+        if !self.is_doze_or_aod() {
+            return;
+        }
+        let target = self.doze_level();
+        // DisplayPowerController writes its own doze brightness on every
+        // DOZE <-> DOZE_SUSPEND transition, bypassing our cached last value.
+        // Compare against the live sysfs node so the override wins quickly
+        // without writing when nothing changed.
+        if crate::utils::read_file_int(crate::paths::bright_path()) == Some(target) {
+            return;
+        }
+        // Force past the writer's cached value: DisplayPowerController writes
+        // the node directly, so our cache can be stale while the node is not.
+        self.write_sysfs_forced(target, dbg);
+    }
+
+    /// Ensure the panel backlight is holding the configured doze level rather than 0.
     pub fn ensure_doze_level(&self, dbg: bool) {
         if self.is_doze_or_aod() {
-            self.write_sysfs(self.hw_min, dbg);
+            self.write_sysfs(self.doze_level(), dbg);
         }
     }
 
@@ -116,7 +217,7 @@ impl Inner {
         match self.current_screen_state() {
             crate::constants::SCREEN_STATE_OFF_AOD
             | crate::constants::SCREEN_STATE_DOZE
-            | crate::constants::SCREEN_STATE_DOZE_SUSPEND => self.hw_min,
+            | crate::constants::SCREEN_STATE_DOZE_SUSPEND => self.doze_level(),
             _ => BRIGHTNESS_OFF,
         }
     }
@@ -166,7 +267,7 @@ impl Inner {
             // AOD keeps the panel lit; the framework drives the doze level.
             // Never write 0 here: the driver applies a zero write even in AOD
             // mode and that blanks the AOD image.
-            self.write_sysfs(self.hw_min, dbg);
+            self.write_sysfs(self.doze_level(), dbg);
             return;
         }
 
@@ -216,7 +317,7 @@ impl Inner {
     /// write. Going through an intermediate level makes both writes a real
     /// value change, so the driver applies the target.
     pub fn state_change_levels(&self, target_hw: i32) -> [i32; 2] {
-        [crate::scaling::compute_state_change_level(self.hw_min, self.hw_max), target_hw]
+        [crate::scaling::compute_state_change_level(self.hw_min(), self.hw_max()), target_hw]
     }
 
     fn apply_brightness_inner(&self, raw: i32, force: bool) {
@@ -243,7 +344,7 @@ impl Inner {
             BRIGHTNESS_OFF
         } else {
             let range = *self.range.read().unwrap();
-            scale_brightness_curved(raw, self.hw_min, self.hw_max, range.min, range.max)
+            scale_brightness_curved(raw, self.hw_min(), self.hw_max(), range.min, range.max)
         };
 
         if dbg {
@@ -278,7 +379,9 @@ impl Inner {
         // not used on OS15+ and the write is rejected for the service uid.
         // Persist to disk so last known brightness survives reboot
         if raw > 0 {
-            let _ = std::fs::write("/data/addon/oplus_display/last_brightness", format!("{}\n", raw));
+            if let Some(ref path) = self.persistence_path {
+                let _ = std::fs::write(path, format!("{}\n", raw));
+            }
         }
     }
 
@@ -294,15 +397,17 @@ impl Inner {
 
         // 1. Try the persistent file backup.
         if target_raw <= 0 {
-            if let Ok(content) = std::fs::read_to_string("/data/addon/oplus_display/last_brightness") {
-                if let Ok(val) = content.trim().parse::<i32>() {
-                    if val > 0 {
-                        target_raw = val;
-                        if dbg {
-                            log_d(&format!(
-                                "[DisplayAdaptor] Restore ({}): fetched from /data/addon/oplus_display/last_brightness: raw={}",
-                                source, target_raw
-                            ));
+            if let Some(ref path) = self.persistence_path {
+                if let Ok(content) = std::fs::read_to_string(path) {
+                    if let Ok(val) = content.trim().parse::<i32>() {
+                        if val > 0 {
+                            target_raw = val;
+                            if dbg {
+                                log_d(&format!(
+                                    "[DisplayAdaptor] Restore ({}): fetched from {}: raw={}",
+                                    source, path.display(), target_raw
+                                ));
+                            }
                         }
                     }
                 }
@@ -342,8 +447,10 @@ impl PanelService {
         range: Arc<RwLock<BrightnessRange>>,
         sysfs_fd: Option<i32>,
     ) -> (Self, Arc<Inner>) {
-        let persisted_raw = std::fs::read_to_string("/data/addon/oplus_display/last_brightness")
-            .ok()
+        let persistence_path = crate::state::resolve_addon_dir().map(|d| d.join("last_brightness"));
+        let persisted_raw = persistence_path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|s| s.trim().parse::<i32>().ok())
             .filter(|&v| v > 0);
         let has_initial = persisted_raw.is_some();
@@ -352,14 +459,16 @@ impl PanelService {
         });
         let inner = Arc::new(Inner {
             store: FeatureStore::default(),
-            hw_min,
-            hw_max,
+            hw_min: AtomicI32::new(hw_min),
+            hw_max: AtomicI32::new(hw_max),
             range,
             last_hw_val: Mutex::new(-1),
             last_raw_val: AtomicI32::new(initial_raw),
             has_brightness: AtomicBool::new(has_initial),
             screen_state: AtomicI32::new(2), // 2 = ON
             sysfs_fd,
+            persistence_path,
+            hook_signal: Arc::new(HookSignal::new()),
         });
         (Self { inner: Arc::clone(&inner) }, inner)
     }
@@ -394,6 +503,9 @@ impl IDisplayPanelFeature for PanelService {
         feature_id: i32,
         feature_values: &mut Vec<i32>,
     ) -> BinderResult<i32> {
+        self.inner
+            .hook_signal
+            .offer_caller(rsbinder::get_calling_uid(), rsbinder::get_calling_pid() as i32);
         let (display, feature) = split_feature_id(feature_id);
         let slots = feature_values.len();
         let dbg = dbg_on();
@@ -412,13 +524,14 @@ impl IDisplayPanelFeature for PanelService {
             || feature == feature::LCD_MAX_BRIGHTNESS
             || feature == feature::LCD_MAX_BRIGHTNESS_ALT
         {
+            let hw_max = self.inner.hw_max();
             if dbg {
                 log_d(&format!(
                     "[PanelService] getDisplayPanelFeatureValue(MAX_BRIGHTNESS): {}",
-                    self.inner.hw_max
+                    hw_max
                 ));
             }
-            let mut values = vec![self.inner.hw_max];
+            let mut values = vec![hw_max];
             values.resize(slots, 0);
             *feature_values = values;
             return Ok(0);
@@ -445,7 +558,47 @@ impl IDisplayPanelFeature for PanelService {
             return Ok(0);
         }
 
+        if feature == feature::AOD_PANEL_CAPABILITY {
+            // Bits consumed by SystemUI SmoothTransitionController:
+            //   1 -> gotoDozeWithOff = false (DOZE only)
+            //   2 -> isSupportSmoothTransition (workshop / seamless AOD)
+            //   4 -> isSupportPanoramicByPanelFeature
+            //   8 -> isSupportPanoramicAllDayByPanelFeature
+            // All switches default to on, preserving the previous 0x0f reply.
+            let mut capability = 0i32;
+            if crate::properties::aod_support() {
+                if crate::properties::aod_doze_only() {
+                    capability |= 1;
+                }
+                capability |= 2;
+                if crate::properties::aod_panoramic_support() {
+                    capability |= 4;
+                    if crate::properties::aod_all_day_support()
+                        && crate::properties::aod_panoramic_all_day_support()
+                    {
+                        capability |= 8;
+                    }
+                }
+            }
+            let mut produced = vec![capability];
+            produced.resize(slots, 0);
+            *feature_values = produced;
+            if dbg {
+                log_d(&format!(
+                    "[PanelService] getDisplayPanelFeatureValue(AOD_PANEL_CAPABILITY): {:?}",
+                    feature_values
+                ));
+            }
+            return Ok(0);
+        }
+
         if feature == feature::AOD {
+            if !crate::properties::aod_support() {
+                let mut produced = vec![0];
+                produced.resize(slots, 0);
+                *feature_values = produced;
+                return Ok(0);
+            }
             let val = self
                 .inner
                 .store
@@ -481,11 +634,14 @@ impl IDisplayPanelFeature for PanelService {
 
         if dbg {
             log_d(&format!(
-                "[PanelService] getDisplayPanelFeatureValue(0x{:x}) unsupported",
+                "[PanelService] getDisplayPanelFeatureValue(0x{:x}) unsupported; returning empty support",
                 feature
             ));
         }
-        Err(rsbinder::StatusCode::UnknownTransaction.into())
+        // Never fail a capability query: SystemUI treats a failed binder call as
+        // "panel feature unavailable" and disables the whole AOD feature chain.
+        feature_values.resize(slots.max(1), 0);
+        Ok(0)
     }
 
     fn r#setDisplayPanelFeatureValue(
@@ -493,6 +649,9 @@ impl IDisplayPanelFeature for PanelService {
         feature_id: i32,
         feature_values: &[i32],
     ) -> BinderResult<i32> {
+        self.inner
+            .hook_signal
+            .offer_caller(rsbinder::get_calling_uid(), rsbinder::get_calling_pid() as i32);
         let (display, feature) = split_feature_id(feature_id);
         let dbg = dbg_on();
         let val = feature_values.first().copied().unwrap_or(0);
@@ -545,7 +704,7 @@ impl IDisplayPanelFeature for PanelService {
             // AOD mode / doze brightness parameter
             self.inner.store.set(display, feature, &Value::Int(val));
             if self.inner.is_doze_or_aod() {
-                self.inner.write_sysfs(self.inner.hw_min, dbg);
+                self.inner.write_sysfs(self.inner.doze_level(), dbg);
             }
             return Ok(0);
         }
@@ -582,6 +741,9 @@ impl IDisplayPanelFeature for PanelService {
         feature_id: i32,
         panel_info: &mut Vec<String>,
     ) -> BinderResult<i32> {
+        self.inner
+            .hook_signal
+            .offer_caller(rsbinder::get_calling_uid(), rsbinder::get_calling_pid() as i32);
         let (display, feature) = split_feature_id(feature_id);
         let mut info = self.inner.store.info(display, feature).unwrap_or_default();
         if info.is_empty() {
@@ -830,5 +992,29 @@ mod tests {
         assert_eq!(inner.screen_state.load(Ordering::SeqCst), crate::constants::SCREEN_STATE_DOZE);
         assert!(inner.is_doze_or_aod());
         assert_eq!(inner.off_level(), 1);
+    }
+
+    #[test]
+    fn hook_signal_ignores_non_system_uid_and_self_pid() {
+        let signal = HookSignal::new();
+        signal.offer_caller(0, 1234);
+        signal.offer_caller(1000, std::process::id() as i32);
+        assert_eq!(signal.current_pid(), 0);
+    }
+
+    #[test]
+    fn inner_hw_bounds_update_atomically() {
+        let range = Arc::new(RwLock::new(BrightnessRange::new(222, 8191)));
+        let (service, inner) = PanelService::new(1, 511, range, None);
+        inner.update_hw_bounds(10, 4095);
+        assert_eq!(inner.hw_min(), 10);
+        assert_eq!(inner.hw_max(), 4095);
+
+        let mut values = vec![0i32; 1];
+        assert_eq!(
+            service.r#getDisplayPanelFeatureValue(feature::MAX_BRIGHTNESS, &mut values).unwrap(),
+            0
+        );
+        assert_eq!(values, vec![4095]);
     }
 }

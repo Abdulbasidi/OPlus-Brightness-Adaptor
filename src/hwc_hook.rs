@@ -534,46 +534,120 @@ pub struct Backlight {
     pub max: i32,
 }
 
-fn read_int(path: &str) -> Option<i32> {
-    std::fs::read_to_string(path)
-        .ok()?
-        .trim()
-        .parse::<i32>()
-        .ok()
-}
-
 /// Discover the backlight node and the panel's brightness bounds.
 ///
-/// `persist.sys.rianixia.obright_min` / `.obright_max` override the nodes
-/// when set, so the sysfs reads are skipped entirely on that path.
+/// `persist.vendor.rianixia.obright_{min,max}` / `persist.sys.rianixia.obright_{min,max}`
+/// override the sysfs nodes when set.
 pub fn discover_backlight() -> io::Result<Backlight> {
-    let prop_min = crate::properties::get_prop_int(crate::paths::persist_obright_min())
-        .filter(|v| *v > 0);
-    let prop_max = crate::properties::get_prop_int(crate::paths::persist_obright_max())
-        .filter(|v| *v > 0);
-    let dirs = [
-        "/sys/class/leds/lcd-backlight",
-        "/sys/class/backlight/panel0-backlight",
-    ];
-    for dir in dirs {
-        if !std::path::Path::new(dir).is_dir() {
+    let override_node = crate::properties::read_override_node();
+    discover_backlight_with(
+        std::path::Path::new("/sys/class/leds"),
+        std::path::Path::new("/sys/class/backlight"),
+        override_node.as_deref(),
+        crate::properties::read_override_min(),
+        crate::properties::read_override_max(),
+    )
+}
+
+pub(crate) fn discover_backlight_with(
+    leds_root: &std::path::Path,
+    bl_root: &std::path::Path,
+    override_node: Option<&str>,
+    prop_min: Option<i32>,
+    prop_max: Option<i32>,
+) -> io::Result<Backlight> {
+    let mut candidates: Vec<(String, String)> = Vec::new();
+
+    if let Some(raw) = override_node.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = std::path::Path::new(raw);
+        if p.is_file() || raw.ends_with("/brightness") {
+            let dir = p
+                .parent()
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            candidates.push((dir, raw.to_string()));
+        } else {
+            candidates.push((raw.to_string(), format!("{}/brightness", raw)));
+        }
+    }
+
+    for dir in [
+        leds_root.join("lcd-backlight"),
+        bl_root.join("panel0-backlight"),
+        bl_root.join("backlight"),
+        bl_root.join("mtk-disp-backlight"),
+    ] {
+        let dir_str = dir.to_string_lossy().into_owned();
+        let node = format!("{}/brightness", dir_str);
+        if !candidates.iter().any(|(_, n)| n == &node) {
+            candidates.push((dir_str, node));
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(bl_root) {
+        let mut bl_dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        bl_dirs.sort();
+        for dir in bl_dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            let dir_str = dir.to_string_lossy().into_owned();
+            let node = format!("{}/brightness", dir_str);
+            if !candidates.iter().any(|(_, n)| n == &node) {
+                candidates.push((dir_str, node));
+            }
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(leds_root) {
+        let mut led_dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        led_dirs.sort();
+        for dir in led_dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            let name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_panel_bl = name.contains("backlight")
+                && (name.contains("lcd") || name.contains("panel") || name.contains("disp"))
+                && !name.contains("button")
+                && !name.contains("keyboard");
+            if !is_panel_bl {
+                continue;
+            }
+            let dir_str = dir.to_string_lossy().into_owned();
+            let node = format!("{}/brightness", dir_str);
+            if !candidates.iter().any(|(_, n)| n == &node) {
+                candidates.push((dir_str, node));
+            }
+        }
+    }
+
+    for (dir, node) in candidates {
+        if !std::path::Path::new(&node).exists() {
             continue;
         }
         let max = prop_max
-            .or_else(|| read_int(&format!("{}/max_hw_brightness", dir)).filter(|v| *v > 0))
-            .or_else(|| read_int(&format!("{}/max_brightness", dir)).filter(|v| *v > 0));
+            .filter(|v| *v > 0)
+            .or_else(|| crate::utils::read_file_int(&format!("{}/max_hw_brightness", dir)).filter(|v| *v > 0))
+            .or_else(|| crate::utils::read_file_int(&format!("{}/max_brightness", dir)).filter(|v| *v > 0))
+            .unwrap_or(511);
         let min = prop_min
-            .or_else(|| read_int(&format!("{}/min_brightness", dir)).filter(|v| *v > 0))
-            .unwrap_or(1);
-        if let Some(max) = max {
-            return Ok(Backlight {
-                dir: dir.to_string(),
-                node: format!("{}/brightness", dir),
-                min,
-                max,
-            });
-        }
+            .filter(|v| *v > 0)
+            .or_else(|| crate::utils::read_file_int(&format!("{}/min_brightness", dir)).filter(|v| *v > 0))
+            .unwrap_or(1)
+            .clamp(1, max.max(1));
+        return Ok(Backlight {
+            dir,
+            node,
+            min,
+            max,
+        });
     }
+
     Err(io::Error::new(
         io::ErrorKind::NotFound,
         "no backlight node found",
@@ -585,8 +659,8 @@ pub fn discover_backlight() -> io::Result<Backlight> {
 /// The whole injection happens in one shot and this returns; no thread is
 /// left behind.
 pub fn install() -> io::Result<InstallReport> {
-    let composer = locate()?;
     let backlight = discover_backlight()?;
+    let composer = locate()?;
 
     let maps = read_maps(composer.pid)?;
     let svc = find_svc_gadget(&maps)
@@ -763,9 +837,46 @@ fn inject(
 ) -> io::Result<InstallReport> {
     if let Some(code_page) = already_patched(tid, composer) {
         let state_page = peek64(tid, code_page + DPTR as u64).unwrap_or(0);
+        let mut led_fd = -1i32;
         if state_page != 0 {
             let _ = poke_bytes(tid, code_page, PAYLOAD);
             let _ = poke_bytes(tid, code_page + DPTR as u64, &state_page.to_le_bytes());
+
+            led_fd = peek32(tid, state_page + STATE as u64)
+                .map(|v| v as i32)
+                .unwrap_or(-1);
+            if led_fd < 0 {
+                let node = backlight.node.as_bytes();
+                if poke_bytes(tid, state_page + PATHBUF as u64, node)
+                    && poke32(tid, state_page + PATHBUF as u64 + node.len() as u64, 0)
+                {
+                    let reopened = remote_syscall(
+                        tid,
+                        svc,
+                        NR_OPENAT,
+                        [
+                            AT_FDCWD,
+                            state_page + PATHBUF as u64,
+                            O_WRONLY_CLOEXEC,
+                            0,
+                            0,
+                            0,
+                        ],
+                    )
+                    .map(|r| r as i32)
+                    .unwrap_or(-1);
+                    if reopened >= 0 {
+                        led_fd = reopened;
+                    }
+                }
+            }
+
+            let mut state = [0u8; STATE_LEN];
+            state[0..4].copy_from_slice(&led_fd.to_le_bytes());
+            state[4..8].copy_from_slice(&backlight.min.to_le_bytes());
+            state[8..12].copy_from_slice(&backlight.max.to_le_bytes());
+            state[12..16].copy_from_slice(&(-1i32).to_le_bytes());
+            let _ = poke_bytes(tid, state_page + STATE as u64, &state);
 
             let mut floats = [0u8; 8];
             floats[0..4].copy_from_slice(&1.0f32.to_le_bytes());
@@ -777,17 +888,17 @@ fn inject(
         }
 
         log_d(&format!(
-            "[HwcHook] HWC already patched (entry {:#x} -> {:#x}, state={:#x})",
-            composer.get_support, code_page, state_page
+            "[HwcHook] HWC already patched (entry {:#x} -> {:#x}, state={:#x}, range={}..{})",
+            composer.get_support, code_page, state_page, backlight.min, backlight.max
         ));
         return Ok(InstallReport {
             pid: composer.pid,
             lib_path: composer.lib_path.clone(),
             page: code_page,
-            state_page: 0,
+            state_page,
             get_support: composer.get_support,
             set_brightness: composer.set_brightness,
-            led_fd: -1,
+            led_fd,
             min_bri: backlight.min,
             max_bri: backlight.max,
         });
@@ -1078,5 +1189,29 @@ mod tests {
         word = (word & !mask) | ((insn as u64) << shift);
         assert_eq!(word, 0x1234_5678_d420_0000);
         assert_eq!((word >> 32) as u32, 0x1234_5678);
+    }
+
+    #[test]
+    fn discover_backlight_finds_generic_backlight_and_applies_obright_min() {
+        let root = std::env::var("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
+            .join("hwc-hook-tests")
+            .join("generic_bl");
+        let leds = root.join("leds");
+        let bl = root.join("backlight");
+        let panel = bl.join("mtk-disp-backlight");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&leds).unwrap();
+        std::fs::create_dir_all(&panel).unwrap();
+        std::fs::write(panel.join("brightness"), "120\n").unwrap();
+        std::fs::write(panel.join("max_brightness"), "4095\n").unwrap();
+
+        let detected = discover_backlight_with(&leds, &bl, None, Some(10), None).unwrap();
+        assert_eq!(detected.min, 10);
+        assert_eq!(detected.max, 4095);
+        assert_eq!(detected.node, format!("{}/brightness", panel.display()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

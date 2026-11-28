@@ -35,6 +35,7 @@ pub const SERVICE_NAME: &str =
     "vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature/default";
 pub const PANEL_ID_SLOTS: usize = 5;
 pub const ADDON_DIR: &str = "/data/addon/oplus_display";
+pub const VENDOR_ADDON_DIR: &str = "/data/vendor/oplus_display";
 
 pub mod feature {
     pub const SILENCE_FLAG: i32 = 0x0;
@@ -83,6 +84,8 @@ pub mod feature {
     pub const FAKE_AOD: i32 = 0xd5;
     pub const PANEL_TYPE: i32 = 0xd6;
     pub const HBM_MAX: i32 = 0xd8;
+    // SystemUI queries 217 (0xd9) for smooth-transition / panoramic AOD support.
+    pub const AOD_PANEL_CAPABILITY: i32 = 0xd9;
     pub const DC_COMPENSATE: i32 = 0xdc;
     pub const FOSS: i32 = 0xe1;
     pub const UIR: i32 = 0xe2;

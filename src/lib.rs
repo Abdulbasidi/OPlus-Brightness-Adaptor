@@ -13,6 +13,7 @@ pub mod hwc_payload;
 pub mod ffi;
 pub mod logging;
 pub mod modes;
+pub mod oos_config;
 pub mod paths;
 pub mod properties;
 pub mod range;

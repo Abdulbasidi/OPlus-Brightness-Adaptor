@@ -4,8 +4,8 @@ use std::sync::{Arc, RwLock};
 
 use crate::constants::SERVICE_NAME;
 use crate::logging::{log_d, log_e};
-use crate::paths::{bright_path, persist_dbg};
-use crate::properties::get_prop;
+use crate::paths::bright_path;
+use crate::properties::{get_prop, read_debug_enabled, read_override_min_float};
 use crate::range::BrightnessRange;
 use crate::service::PanelService;
 use crate::state::ensure_addon_dir;
@@ -13,15 +13,15 @@ use crate::utils::{get_max_brightness, get_min_brightness};
 
 // debug check
 pub fn dbg_on() -> bool {
-    get_prop(persist_dbg()).as_deref() == Some("true")
+    read_debug_enabled()
 }
 
 // main runner
 pub fn run() {
-    // Diagnostic mode: install the composer hook and exit without registering
-    // the Binder service. Used to verify the injection on a device without
-    // disturbing the running adaptor.
-    if std::env::args().any(|a| a == "--selftest") {
+    let dbg = dbg_on();
+    // Diagnostic modes are dev-only: the argument alone must not trigger them
+    // on a production device.
+    if dbg && std::env::args().any(|a| a == "--selftest") {
         match crate::selftest::run() {
             Ok(r) => log_d(&format!(
                 "[HwcSelftest] page={:#x} state={:#x} support_ret={} support={} set_ret={} set_val={} node_set={} off_ret={} node_off={} write_ret={}",
@@ -33,7 +33,7 @@ pub fn run() {
         return;
     }
 
-    if std::env::args().any(|a| a == "--gui-hook") {
+    if dbg && std::env::args().any(|a| a == "--gui-hook") {
         match crate::gui_hook::install() {
             Ok(report) => log_d(&format!(
                 "[GuiHook] installed: pid={} page={:#x} fd={} range={}..{}",
@@ -44,7 +44,7 @@ pub fn run() {
         return;
     }
 
-    if std::env::args().any(|a| a == "--hook-only") {
+    if dbg && std::env::args().any(|a| a == "--hook-only") {
         let res = crate::gui_hook::install().or_else(|_| crate::hwc_hook::install());
         match res {
             Ok(report) => log_d(&format!(
@@ -56,7 +56,6 @@ pub fn run() {
         return;
     }
 
-    let dbg = dbg_on();
     log_d("[DisplayAdaptor] Starting vendor.oplus.hardware.displaypanelfeature-service AIDL HAL...");
 
     ensure_addon_dir();
@@ -67,12 +66,18 @@ pub fn run() {
     }
     rsbinder::ProcessState::start_thread_pool();
 
-    let hw_min = get_min_brightness(dbg);
-    let hw_max = get_max_brightness(dbg);
+    let (hw_min, hw_max, bright_node) = match crate::hwc_hook::discover_backlight() {
+        Ok(bl) => (bl.min, bl.max, bl.node),
+        Err(_) => (
+            get_min_brightness(dbg),
+            get_max_brightness(dbg),
+            bright_path().to_string(),
+        ),
+    };
     if dbg {
         log_d(&format!(
-            "[DisplayAdaptor] Detected hardware brightness limits: min={}, max={}",
-            hw_min, hw_max
+            "[DisplayAdaptor] Detected hardware brightness limits: min={}, max={}, node={}",
+            hw_min, hw_max, bright_node
         ));
     }
 
@@ -86,7 +91,7 @@ pub fn run() {
     }
     let range_arc = Arc::new(RwLock::new(range));
 
-    let file_fd = match OpenOptions::new().write(true).open(bright_path()) {
+    let file_fd = match OpenOptions::new().write(true).open(&bright_node) {
         Ok(file) => {
             let fd = file.as_raw_fd();
             std::mem::forget(file);
@@ -95,14 +100,14 @@ pub fn run() {
         Err(e) => {
             log_e(&format!(
                 "[DisplayAdaptor] Could not open sysfs brightness file {}: {}",
-                bright_path(),
+                bright_node,
                 e
             ));
             None
         }
     };
 
-    let (service, _inner) = PanelService::new(hw_min, hw_max, Arc::clone(&range_arc), file_fd);
+    let (service, inner) = PanelService::new(hw_min, hw_max, Arc::clone(&range_arc), file_fd);
 
     if let Err(err) = service.register() {
         log_e(&format!(
@@ -113,40 +118,100 @@ pub fn run() {
     }
     log_d(&format!("[DisplayAdaptor] Registered {}", SERVICE_NAME));
 
-    // Active DOZE_SUSPEND refusal watchdog.
-    // Continuously clamps debug.tracing.screen_state to DOZE if the framework attempts
-    // to revert to DOZE_SUSPEND (4), eliminating the 1s oscillation loop.
+    // Keep the configured doze/AOD backlight level stable. A single write at
+    // the state transition can be overwritten by a later DisplayPowerController
+    // brightness update, so re-apply at a low frequency only while dozing.
+    let doze_inner = Arc::clone(&inner);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        doze_inner.enforce_doze_brightness(dbg);
+    });
 
-    // Inject brightness interceptor into system_server (libgui.so). The target
-    // process writes the panel node directly, eliminating the need for property listeners.
+    // Inject brightness interceptor into system_server (libgui.so) without scanning /proc
+    // during early HAL startup. system_server's PID is captured from Binder IPC first, with
+    // a capped post-boot fallback only if no Binder call arrives.
     std::thread::spawn(move || {
         let mut installed_pid = 0;
-        loop {
-            let alive = if installed_pid > 0 {
-                std::fs::read_to_string(format!("/proc/{}/status", installed_pid))
-                    .map(|s| !s.contains("State:\tZ"))
-                    .unwrap_or(false)
-            } else {
-                false
-            };
+        let mut applied_bounds = (hw_min, hw_max);
+        let mut applied_min_float_bits = read_override_min_float().unwrap_or(0.0).to_bits();
+        let mut consecutive_failures = 0u32;
+        let mut fallback_scans = 0u32;
 
-            if !alive {
-                match crate::gui_hook::install() {
+        loop {
+            if installed_pid > 0 {
+                let alive = std::fs::read_to_string(format!("/proc/{}/status", installed_pid))
+                    .map(|s| !s.contains("State:\tZ"))
+                    .unwrap_or(false);
+                if !alive {
+                    inner.hook_signal.clear_pid_if(installed_pid);
+                    installed_pid = 0;
+                    consecutive_failures = 0;
+                    continue;
+                }
+
+                let cur_min_float_bits = read_override_min_float().unwrap_or(0.0).to_bits();
+                if let Ok(bl) = crate::hwc_hook::discover_backlight() {
+                    if (bl.min, bl.max) != applied_bounds
+                        || cur_min_float_bits != applied_min_float_bits
+                    {
+                        inner.update_hw_bounds(bl.min, bl.max);
+                        if let Ok(report) = crate::gui_hook::install_for_pid(installed_pid) {
+                            applied_bounds = (report.min_bri, report.max_bri);
+                            applied_min_float_bits = cur_min_float_bits;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                continue;
+            }
+
+            let candidate_pid = inner.hook_signal.wait_timeout(std::time::Duration::from_secs(2));
+            if candidate_pid > 0 {
+                match crate::gui_hook::install_for_pid(candidate_pid) {
                     Ok(report) => {
                         log_d(&format!(
                             "[Hook] installed: pid={} page={:#x} fd={} range={}..{}",
                             report.pid, report.page, report.led_fd, report.min_bri, report.max_bri
                         ));
+                        inner.update_hw_bounds(report.min_bri, report.max_bri);
                         installed_pid = report.pid;
+                        applied_bounds = (report.min_bri, report.max_bri);
+                        applied_min_float_bits = read_override_min_float().unwrap_or(0.0).to_bits();
+                        consecutive_failures = 0;
                     }
                     Err(e) => {
+                        consecutive_failures = consecutive_failures.saturating_add(1);
                         log_e(&format!("[Hook] install failed: {}", e));
-                        std::thread::sleep(std::time::Duration::from_secs(1));
-                        continue;
+                        if !crate::gui_hook::is_system_server_pid(candidate_pid) {
+                            inner.hook_signal.clear_pid_if(candidate_pid);
+                        }
+                        let delay_secs = (1u64 << consecutive_failures.min(6)).min(60);
+                        std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+                    }
+                }
+                continue;
+            }
+
+            if get_prop("sys.boot_completed").as_deref() == Some("1") && fallback_scans < 3 {
+                fallback_scans += 1;
+                match crate::gui_hook::install() {
+                    Ok(report) => {
+                        log_d(&format!(
+                            "[Hook] installed (post-boot fallback): pid={} page={:#x} fd={} range={}..{}",
+                            report.pid, report.page, report.led_fd, report.min_bri, report.max_bri
+                        ));
+                        inner.update_hw_bounds(report.min_bri, report.max_bri);
+                        installed_pid = report.pid;
+                        applied_bounds = (report.min_bri, report.max_bri);
+                        applied_min_float_bits = read_override_min_float().unwrap_or(0.0).to_bits();
+                        consecutive_failures = 0;
+                    }
+                    Err(e) => {
+                        log_e(&format!("[Hook] fallback install failed: {}", e));
+                        std::thread::sleep(std::time::Duration::from_secs(5 * fallback_scans as u64));
                     }
                 }
             }
-            std::thread::sleep(std::time::Duration::from_secs(2));
         }
     });
 

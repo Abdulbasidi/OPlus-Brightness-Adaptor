@@ -14,7 +14,10 @@ impl BrightnessRange {
     }
 
     pub fn init() -> Self {
-        let s = Self { min: FALLBACK_MIN, max: FALLBACK_MAX };
+        let (min, max) = crate::oos_config::detect_vendor_oos_table()
+            .map(|t| (t.min_level, t.max_level))
+            .unwrap_or((FALLBACK_MIN, FALLBACK_MAX));
+        let s = Self { min, max };
         if dbg_on() {
             log_d(&format!("[BrightnessRange] Initialized with range: min={}, max={}", s.min, s.max));
         }

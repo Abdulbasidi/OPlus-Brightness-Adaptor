@@ -75,10 +75,10 @@ pub struct GuiTarget {
     pub lib_path: String,
     pub set_brightness: u64,
     pub get_support: u64,
-    pub set_power_mode: u64,
+    pub set_power_mode: Option<u64>,
     pub set_name: String,
     pub support_name: String,
-    pub power_name: String,
+    pub power_name: Option<String>,
     pub abi_mode: u32,
     pub support_abi: u32,
     pub struct_offset: u32,
@@ -153,6 +153,34 @@ pub fn score_set_power_mode(name: &str) -> Option<u32> {
     Some(score)
 }
 
+pub fn cmdline_is_system_server(raw: &[u8]) -> bool {
+    raw.split(|&b| b == 0)
+        .next()
+        .map(|s| s == b"system_server")
+        .unwrap_or(false)
+}
+
+pub fn is_system_server_pid(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    std::fs::read(format!("/proc/{}/cmdline", pid))
+        .map(|raw| cmdline_is_system_server(&raw))
+        .unwrap_or(false)
+}
+
+fn find_gui_lib_in_maps(maps: &[MapLine]) -> Option<String> {
+    for m in maps {
+        if m.path.ends_with("/libgui.so")
+            || m.path.ends_with("/libgui_window.so")
+            || m.path.ends_with("/libsurfaceflinger_client.so")
+        {
+            return Some(m.path.clone());
+        }
+    }
+    None
+}
+
 pub fn find_system_server() -> Option<(i32, String)> {
     for entry in std::fs::read_dir("/proc").ok()? {
         let entry = match entry.ok() {
@@ -166,22 +194,17 @@ pub fn find_system_server() -> Option<(i32, String)> {
             Err(_) => continue,
         };
         let cmdline = std::fs::read(format!("/proc/{}/cmdline", pid)).unwrap_or_default();
-        let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-        if !cmdline.contains("system_server") {
+        if !cmdline_is_system_server(&cmdline) {
             continue;
         }
-        log_d(&format!("[GuiHook] candidate system_server pid {} ({})", pid, cmdline.trim()));
+        let cmdline_str = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+        log_d(&format!("[GuiHook] candidate system_server pid {} ({})", pid, cmdline_str.trim()));
         let maps = match read_maps(pid) {
             Ok(m) => m,
             Err(_) => continue,
         };
-        for m in &maps {
-            if m.path.ends_with("/libgui.so")
-                || m.path.ends_with("/libgui_window.so")
-                || m.path.ends_with("/libsurfaceflinger_client.so")
-            {
-                return Some((pid, m.path.clone()));
-            }
+        if let Some(lib_path) = find_gui_lib_in_maps(&maps) {
+            return Some((pid, lib_path));
         }
     }
     None
@@ -191,7 +214,7 @@ fn resolve_symbols(
     maps: &[MapLine],
     elf: &Elf,
     lib_path: &str,
-) -> Option<(u64, u64, u64, String, String, String, SetBrightnessAbi, SupportAbi)> {
+) -> Option<(u64, u64, Option<u64>, String, String, Option<String>, SetBrightnessAbi, SupportAbi)> {
     let mut best_set: Option<(&Symbol, u32, SetBrightnessAbi)> = None;
     let mut best_sup: Option<(&Symbol, u32, SupportAbi)> = None;
     let mut best_power: Option<(&Symbol, u32)> = None;
@@ -225,7 +248,6 @@ fn resolve_symbols(
 
     let (set_sym, set_score, set_abi) = best_set?;
     let (sup_sym, sup_score, sup_abi) = best_sup?;
-    let (power_sym, power_score) = best_power?;
 
     log_d(&format!(
         "[GuiHook] matched setDisplayBrightness: \"{}\" (score={}, abi={:?})",
@@ -235,14 +257,23 @@ fn resolve_symbols(
         "[GuiHook] matched getDisplayBrightnessSupport: \"{}\" (score={}, abi={:?})",
         sup_sym.name, sup_score, sup_abi
     ));
-    log_d(&format!(
-        "[GuiHook] matched setDisplayPowerMode: \"{}\" (score={})",
-        power_sym.name, power_score
-    ));
 
     let set_addr = runtime_address(maps, elf, lib_path, set_sym.value)?;
     let sup_addr = runtime_address(maps, elf, lib_path, sup_sym.value)?;
-    let power_addr = runtime_address(maps, elf, lib_path, power_sym.value)?;
+
+    let (power_addr, power_name) = match best_power {
+        Some((power_sym, power_score)) => {
+            log_d(&format!(
+                "[GuiHook] matched setDisplayPowerMode: \"{}\" (score={})",
+                power_sym.name, power_score
+            ));
+            match runtime_address(maps, elf, lib_path, power_sym.value) {
+                Some(addr) => (Some(addr), Some(power_sym.name.clone())),
+                None => (None, None),
+            }
+        }
+        None => (None, None),
+    };
 
     Some((
         set_addr,
@@ -250,19 +281,15 @@ fn resolve_symbols(
         power_addr,
         set_sym.name.clone(),
         sup_sym.name.clone(),
-        power_sym.name.clone(),
+        power_name,
         set_abi,
         sup_abi,
     ))
 }
 
-pub fn locate() -> io::Result<GuiTarget> {
-    let (pid, lib_path) = find_system_server().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "system_server process not found")
-    })?;
+fn locate_from_maps(pid: i32, lib_path: String, maps: Vec<MapLine>) -> io::Result<GuiTarget> {
     let data = std::fs::read(&lib_path)?;
     let elf = Elf::parse(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let maps = read_maps(pid)?;
     let (
         set_brightness,
         get_support,
@@ -291,6 +318,28 @@ pub fn locate() -> io::Result<GuiTarget> {
         support_abi: sup_abi.mode_code(),
         struct_offset: set_abi.struct_offset(),
     })
+}
+
+pub fn locate_pid(pid: i32) -> io::Result<GuiTarget> {
+    if !is_system_server_pid(pid) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("pid {} is not system_server", pid),
+        ));
+    }
+    let maps = read_maps(pid)?;
+    let lib_path = find_gui_lib_in_maps(&maps).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "libgui.so not mapped in system_server")
+    })?;
+    locate_from_maps(pid, lib_path, maps)
+}
+
+pub fn locate() -> io::Result<GuiTarget> {
+    let (pid, lib_path) = find_system_server().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "system_server process not found")
+    })?;
+    let maps = read_maps(pid)?;
+    locate_from_maps(pid, lib_path, maps)
 }
 
 fn already_patched(tid: i32, target: &GuiTarget) -> Option<u64> {
@@ -413,9 +462,46 @@ fn inject(
 ) -> io::Result<InstallReport> {
     if let Some(code_page) = already_patched(tid, target) {
         let state_page = peek64(tid, code_page + DPTR as u64).unwrap_or(0);
+        let mut led_fd = -1i32;
         if state_page != 0 {
             let _ = poke_bytes(tid, code_page, PAYLOAD);
             let _ = poke_bytes(tid, code_page + DPTR as u64, &state_page.to_le_bytes());
+
+            led_fd = peek32(tid, state_page + STATE as u64)
+                .map(|v| v as i32)
+                .unwrap_or(-1);
+            if led_fd < 0 {
+                let node = backlight.node.as_bytes();
+                if poke_bytes(tid, state_page + PATHBUF as u64, node)
+                    && poke32(tid, state_page + PATHBUF as u64 + node.len() as u64, 0)
+                {
+                    let reopened = remote_syscall(
+                        tid,
+                        svc,
+                        NR_OPENAT,
+                        [
+                            AT_FDCWD,
+                            state_page + PATHBUF as u64,
+                            O_WRONLY_CLOEXEC,
+                            0,
+                            0,
+                            0,
+                        ],
+                    )
+                    .map(|r| r as i32)
+                    .unwrap_or(-1);
+                    if reopened >= 0 {
+                        led_fd = reopened;
+                    }
+                }
+            }
+
+            let mut state = [0u8; STATE_LEN];
+            state[0..4].copy_from_slice(&led_fd.to_le_bytes());
+            state[4..8].copy_from_slice(&backlight.min.to_le_bytes());
+            state[8..12].copy_from_slice(&backlight.max.to_le_bytes());
+            state[12..16].copy_from_slice(&(-1i32).to_le_bytes());
+            let _ = poke_bytes(tid, state_page + STATE as u64, &state);
 
             let mut floats = [0u8; 8];
             floats[0..4].copy_from_slice(&1.0f32.to_le_bytes());
@@ -425,14 +511,16 @@ fn inject(
             let lut = build_brightness_lut(backlight.max);
             let _ = poke_bytes(tid, state_page + LUT as u64, &lut);
 
-            let _ = poke_bytes(tid, code_page + RET_POWER as u64, &(target.set_power_mode + 4).to_le_bytes());
-            let orig_power_word = peek32(tid, target.set_power_mode).unwrap_or(0);
-            if (orig_power_word & 0xfc00_0000) != B_OPCODE && orig_power_word != 0 {
-                let _ = poke32(tid, code_page + DISPLACED_POWER as u64, orig_power_word);
-            }
-            if let Some(branch_power) = encode_branch(target.set_power_mode, code_page + STUB_POWER as u64) {
-                if (orig_power_word & 0xfc00_0000) != B_OPCODE {
-                    let _ = poke32(tid, target.set_power_mode, branch_power);
+            if let Some(power_addr) = target.set_power_mode {
+                let _ = poke_bytes(tid, code_page + RET_POWER as u64, &(power_addr + 4).to_le_bytes());
+                let orig_power_word = peek32(tid, power_addr).unwrap_or(0);
+                if (orig_power_word & 0xfc00_0000) != B_OPCODE && orig_power_word != 0 {
+                    let _ = poke32(tid, code_page + DISPLACED_POWER as u64, orig_power_word);
+                }
+                if let Some(branch_power) = encode_branch(power_addr, code_page + STUB_POWER as u64) {
+                    if (orig_power_word & 0xfc00_0000) != B_OPCODE {
+                        let _ = poke32(tid, power_addr, branch_power);
+                    }
                 }
             }
         }
@@ -449,17 +537,17 @@ fn inject(
         let struct_offset = peek32(tid, state_page + STRUCT_OFFSET as u64).unwrap_or(0x10);
         let raw_float = f32::from_bits(peek32(tid, state_page + 0x030).unwrap_or(0));
         log_d(&format!(
-            "[GuiHook] system_server already patched (entry {:#x} -> {:#x}, state={:#x}): support_calls={} set_calls={} power_calls={} clamped_suspend={} last_power={} raw_float={:.4} last_val={} wresult={} (abi_mode={}, support_abi={}, struct_offset={:#x})",
-            target.get_support, code_page, state_page, support_calls, set_calls, power_calls, power_clamped, last_power, raw_float, last_val, wresult, abi_mode, support_abi, struct_offset
+            "[GuiHook] system_server already patched (entry {:#x} -> {:#x}, state={:#x}, range={}..{}): support_calls={} set_calls={} power_calls={} clamped_suspend={} last_power={} raw_float={:.4} last_val={} wresult={} (abi_mode={}, support_abi={}, struct_offset={:#x})",
+            target.get_support, code_page, state_page, backlight.min, backlight.max, support_calls, set_calls, power_calls, power_clamped, last_power, raw_float, last_val, wresult, abi_mode, support_abi, struct_offset
         ));
         return Ok(InstallReport {
             pid: target.pid,
             lib_path: target.lib_path.clone(),
             page: code_page,
-            state_page: 0,
+            state_page,
             get_support: target.get_support,
             set_brightness: target.set_brightness,
-            led_fd: -1,
+            led_fd,
             min_bri: backlight.min,
             max_bri: backlight.max,
         });
@@ -529,28 +617,30 @@ fn inject(
         return Err(io::Error::new(io::ErrorKind::Other, "dptr write failed"));
     }
 
-    let orig_power_word = peek32(tid, target.set_power_mode).unwrap_or(0);
-    if (orig_power_word & 0xfc00_0000) != B_OPCODE && orig_power_word != 0 {
-        let _ = poke32(tid, code_page + DISPLACED_POWER as u64, orig_power_word);
-    }
-    let _ = poke_bytes(tid, code_page + RET_POWER as u64, &(target.set_power_mode + 4).to_le_bytes());
-
     let branch_support = encode_branch(target.get_support, code_page + STUB_SUPPORT as u64)
         .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "support stub out of reach"))?;
     let branch_set = encode_branch(target.set_brightness, code_page + STUB_SET as u64)
         .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "set stub out of reach"))?;
-    let branch_power = encode_branch(target.set_power_mode, code_page + STUB_POWER as u64)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "power stub out of reach"))?;
 
     if !poke32(tid, target.get_support, branch_support)
         || !poke32(tid, target.set_brightness, branch_set)
-        || !poke32(tid, target.set_power_mode, branch_power)
     {
         return Err(io::Error::new(io::ErrorKind::Other, "entry point patch failed"));
     }
 
+    if let Some(power_addr) = target.set_power_mode {
+        let orig_power_word = peek32(tid, power_addr).unwrap_or(0);
+        if (orig_power_word & 0xfc00_0000) != B_OPCODE && orig_power_word != 0 {
+            let _ = poke32(tid, code_page + DISPLACED_POWER as u64, orig_power_word);
+        }
+        let _ = poke_bytes(tid, code_page + RET_POWER as u64, &(power_addr + 4).to_le_bytes());
+        if let Some(branch_power) = encode_branch(power_addr, code_page + STUB_POWER as u64) {
+            let _ = poke32(tid, power_addr, branch_power);
+        }
+    }
+
     log_d(&format!(
-        "[GuiHook] patched system_server pid {} ({}): support={:#x} set={:#x} power={:#x} code={:#x} state={:#x} fd={} range={}..{} (abi_mode={}, support_abi={})",
+        "[GuiHook] patched system_server pid {} ({}): support={:#x} set={:#x} power={:?} code={:#x} state={:#x} fd={} range={}..{} (abi_mode={}, support_abi={})",
         target.pid,
         target.lib_path,
         target.get_support,
@@ -578,9 +668,7 @@ fn inject(
     })
 }
 
-pub fn install() -> io::Result<InstallReport> {
-    let target = locate()?;
-    let backlight = discover_backlight()?;
+fn install_target(target: GuiTarget, backlight: Backlight) -> io::Result<InstallReport> {
     let tid = seize_and_stop(target.pid)
         .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "cannot stop system_server thread"))?;
     let maps = read_maps(target.pid)?;
@@ -590,6 +678,18 @@ pub fn install() -> io::Result<InstallReport> {
     let res = inject(tid, svc, &target, &backlight);
     unsafe { ptrace(PTRACE_DETACH, tid, std::ptr::null_mut(), std::ptr::null_mut()) };
     res
+}
+
+pub fn install_for_pid(pid: i32) -> io::Result<InstallReport> {
+    let backlight = discover_backlight()?;
+    let target = locate_pid(pid)?;
+    install_target(target, backlight)
+}
+
+pub fn install() -> io::Result<InstallReport> {
+    let backlight = discover_backlight()?;
+    let target = locate()?;
+    install_target(target, backlight)
 }
 
 #[cfg(test)]
@@ -716,5 +816,13 @@ mod tests {
         };
         assert_eq!(u32_at(0x200), 0x1000_1005); // adr x5, dptr
         assert_eq!(u32_at(0x204), 0xf940_00a4); // ldr x4, [x5]
+    }
+
+    #[test]
+    fn cmdline_matching_rejects_unrelated_processes() {
+        assert!(cmdline_is_system_server(b"system_server\0"));
+        assert!(!cmdline_is_system_server(b"/vendor/bin/hw/system_server_helper\0"));
+        assert!(!cmdline_is_system_server(b"com.example.app\0system_server\0"));
+        assert!(!cmdline_is_system_server(b""));
     }
 }

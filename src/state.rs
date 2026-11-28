@@ -3,7 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-use crate::constants::{feature_to_filename, ADDON_DIR};
+use crate::constants::feature_to_filename;
+#[cfg(not(test))]
+use crate::constants::{ADDON_DIR, VENDOR_ADDON_DIR};
 use crate::logging::log_e;
 use crate::sysfs_nodes::{feature_is_writable, feature_to_node, SYSFS_ROOT};
 
@@ -85,6 +87,9 @@ impl FeatureStore {
     }
 
     fn addon_file(&self, feature: i32) -> Option<PathBuf> {
+        if self.addon_root.as_os_str().is_empty() || !self.addon_root.is_dir() {
+            return None;
+        }
         feature_to_filename(feature).map(|name| self.addon_root.join(name))
     }
 
@@ -166,19 +171,32 @@ impl FeatureStore {
 
 impl Default for FeatureStore {
     fn default() -> Self {
-        Self::with_sysfs(SYSFS_ROOT, ADDON_DIR)
+        Self::with_sysfs(SYSFS_ROOT, resolve_addon_dir().unwrap_or_default())
+    }
+}
+
+/// Prefer `/data/vendor/oplus_display` to avoid `system_data_file` denials from vendor context.
+pub fn resolve_addon_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let vendor_dir = Path::new(VENDOR_ADDON_DIR);
+        if vendor_dir.is_dir() || fs::create_dir_all(vendor_dir).is_ok() {
+            return Some(vendor_dir.to_path_buf());
+        }
+        let legacy_dir = Path::new(ADDON_DIR);
+        if legacy_dir.is_dir() {
+            return Some(legacy_dir.to_path_buf());
+        }
+        None
     }
 }
 
 pub fn ensure_addon_dir() {
-    let p = Path::new(ADDON_DIR);
-    if !p.exists() {
-        let _ = fs::create_dir_all(p);
-    }
-    unsafe {
-        let c_path = std::ffi::CString::new(ADDON_DIR).unwrap();
-        libc::chmod(c_path.as_ptr(), 0o777);
-    }
+    let _ = resolve_addon_dir();
 }
 
 #[cfg(test)]
