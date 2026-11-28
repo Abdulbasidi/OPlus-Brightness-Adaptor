@@ -6,7 +6,13 @@ use crate::constants::STATE_CHANGE_LEVEL;
 pub const NORMAL_MAX_FLOAT: f32 = 127.0 / 255.0;
 
 pub fn build_brightness_lut(hw_max: i32) -> [u8; 256 * 4] {
-    let min_float = crate::properties::read_override_min_float()
+    // obright_min is the authoritative raw minimum. Without this conversion the
+    // injected LUT keeps the vendor OOS float floor (e.g. ~0.55 on some panels)
+    // and never lets the backlight go below ~280 even when obright_min=10.
+    let min_float = crate::properties::read_override_min()
+        .filter(|&v| v > 0)
+        .map(|v| v as f32 / hw_max.max(1) as f32)
+        .or_else(crate::properties::read_override_min_float)
         .or_else(|| crate::oos_config::detect_vendor_oos_table().map(|t| t.min_float))
         .unwrap_or(0.0);
     build_brightness_lut_with_floor(hw_max, min_float)
@@ -155,6 +161,21 @@ mod tests {
         assert!(read_f32(19) > 0.0);
         assert_eq!(read_f32(127), 1.0);
         assert_eq!(read_f32(255), 1.0);
+    }
+
+    #[test]
+    fn test_lut_floor_from_obright_min_allows_low_backlight() {
+        // obright_min=10 on a 511-step panel must not keep the vendor OOS
+        // floor (~0.3-0.45) which pinned the panel around 160-280.
+        let floor = 10.0f32 / 511.0;
+        let lut = build_brightness_lut_with_floor(511, floor);
+        let read_f32 = |idx: usize| -> f32 {
+            f32::from_le_bytes(lut[idx * 4..(idx + 1) * 4].try_into().unwrap())
+        };
+        assert_eq!(read_f32(0), 0.0);
+        assert_eq!(read_f32(4), 0.0); // 4/255 = 0.0157 < floor
+        assert!(read_f32(5) > 0.0);
+        assert_eq!(read_f32(127), 1.0);
     }
 
     #[test]
