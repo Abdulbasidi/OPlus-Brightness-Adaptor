@@ -11,7 +11,7 @@ Download the package from the [Latest Release](https://github.com/ryanistr/OPlus
 Copy these files into your vendor tree:
 
 ```text
-vendor/bin/hw/vendor.xia.display.adaptor-V7@1.1-service
+vendor/bin/hw/vendor.xia.display.adaptor-V7@1.2-service
 vendor/etc/init/init.xia.display.adaptor.rc
 vendor/etc/vintf/manifest/manifest_rianixia_displaypanelfeature_aidl.xml
 ```
@@ -32,7 +32,6 @@ Each property takes `1` to turn it on and `0` to turn it off unless noted.
 | `persist.sys.rianixia.aod_support` | Turns AOD on or off. |
 | `persist.sys.rianixia.aod_panoramic_support` | Turns Full-Screen/Panoramic AOD on or off. |
 | `persist.sys.rianixia.aod_all_day_support` | Turns all-day AOD on or off. |
-| `persist.sys.rianixia.aod_panoramic_all_day_support` | Turns all-day Full-Screen AOD on or off. |
 | `persist.sys.rianixia.aod_doze_only` | Keeps AOD in the DOZE state. |
 | `persist.sys.rianixia.debug` | Turns debug logs on or off. |
 

@@ -191,8 +191,7 @@ SystemUI reads feature 217 from this HAL at startup. The HAL builds that value f
 | `aod_doze_only` | 1 | `1` sets `gotoDozeWithOff=false`, DOZE only |
 | smooth transition | 2 | always set when `aod_support` is `1` |
 | `aod_panoramic_support` | 4 | `0` clears bit 4 and bit 8 |
-| `aod_all_day_support` | 8 | `0` clears bit 8 |
-| `aod_panoramic_all_day_support` | 8 | `0` clears bit 8 |
+| `aod_all_day_support` | 8 | `0` clears bit 8. Requires bit 4. |
 
 With no properties set, the reply is `0x0f`. SystemUI will not clear a secure key already set to `1`, so reboot or delete `oplus_keyguard_panoramic_aod_support` and `oplus_keyguard_panoramic_aod_all_day_support` after a change.
 

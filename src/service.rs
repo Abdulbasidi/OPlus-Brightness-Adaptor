@@ -573,9 +573,7 @@ impl IDisplayPanelFeature for PanelService {
                 capability |= 2;
                 if crate::properties::aod_panoramic_support() {
                     capability |= 4;
-                    if crate::properties::aod_all_day_support()
-                        && crate::properties::aod_panoramic_all_day_support()
-                    {
+                    if crate::properties::aod_all_day_support() {
                         capability |= 8;
                     }
                 }

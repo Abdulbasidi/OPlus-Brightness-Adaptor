@@ -127,16 +127,6 @@ pub(crate) fn aod_panoramic_support() -> bool {
     )
 }
 
-pub(crate) fn aod_panoramic_all_day_support() -> bool {
-    read_bool_prop(
-        &[
-            crate::paths::vendor_aod_panoramic_all_day(),
-            crate::paths::persist_aod_panoramic_all_day(),
-        ],
-        true,
-    )
-}
-
 pub(crate) fn read_doze_brightness() -> Option<i32> {
     [
         crate::paths::vendor_doze_brightness(),

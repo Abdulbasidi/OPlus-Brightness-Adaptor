@@ -37,5 +37,3 @@ pub(crate) fn vendor_aod_doze_only() -> &'static str { "persist.vendor.rianixia.
 pub(crate) fn persist_aod_doze_only() -> &'static str { "persist.sys.rianixia.aod_doze_only" }
 pub(crate) fn vendor_aod_panoramic() -> &'static str { "persist.vendor.rianixia.aod_panoramic_support" }
 pub(crate) fn persist_aod_panoramic() -> &'static str { "persist.sys.rianixia.aod_panoramic_support" }
-pub(crate) fn vendor_aod_panoramic_all_day() -> &'static str { "persist.vendor.rianixia.aod_panoramic_all_day_support" }
-pub(crate) fn persist_aod_panoramic_all_day() -> &'static str { "persist.sys.rianixia.aod_panoramic_all_day_support" }
