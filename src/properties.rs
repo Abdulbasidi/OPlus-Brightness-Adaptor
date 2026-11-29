@@ -100,9 +100,12 @@ pub(crate) fn read_bool_prop(keys: &[&str], default: bool) -> bool {
 }
 
 pub(crate) fn colormode_bridge_enabled() -> bool {
+    // Opt-in: most users do not want any colour-mode polling or SF writes.
+    // Set persist.vendor.rianixia.colormode_bridge=1 (or the persist.sys
+    // fallback) to enable; anything else leaves the bridge off.
     read_bool_prop(
         &[crate::paths::vendor_colormode_bridge(), crate::paths::persist_colormode_bridge()],
-        true,
+        false,
     )
 }
 

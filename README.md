@@ -34,7 +34,7 @@ Each property takes `1` to turn it on and `0` to turn it off unless noted.
 | `persist.sys.rianixia.aod_all_day_support` | Turns all-day AOD on or off. |
 | `persist.sys.rianixia.aod_doze_only` | Keeps AOD in the DOZE state. |
 | `persist.sys.rianixia.debug` | Turns debug logs on or off. |
-| `persist.sys.rianixia.colormode_bridge` | Turns the colour mode bridge on or off. On by default. |
+| `persist.sys.rianixia.colormode_bridge` | Turns the colour mode bridge on or off. Off by default; set `1` to enable. |
 | `persist.sys.rianixia.colormode_standard` | OPlus mode used for Standard. Default `15`. |
 | `persist.sys.rianixia.colormode_natural` | OPlus mode used for Natural. Default `16`. |
 | `persist.sys.rianixia.colormode_vivid` | OPlus mode used for Vivid. Default `17`. |

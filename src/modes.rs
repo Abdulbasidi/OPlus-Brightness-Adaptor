@@ -38,10 +38,10 @@ fn apply_sf_saturation(kind: i32, dbg: bool) {
     let saturation = match kind {
         1 => crate::properties::get_prop_float(crate::paths::vendor_colormode_sf_natural())
             .or_else(|| crate::properties::get_prop_float(crate::paths::persist_colormode_sf_natural()))
-            .unwrap_or(1.20f32),
+            .unwrap_or(1.05f32),
         2 => crate::properties::get_prop_float(crate::paths::vendor_colormode_sf_vivid())
             .or_else(|| crate::properties::get_prop_float(crate::paths::persist_colormode_sf_vivid()))
-            .unwrap_or(1.25f32),
+            .unwrap_or(1.20f32),
         _ => 1.0f32,
     };
 
@@ -191,11 +191,23 @@ pub fn run() {
     std::thread::spawn(move || {
         let mut last_mode = -1;
         let mut last_oplus_mode = -1;
+        let mut was_enabled = false;
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(200));
             if !crate::properties::colormode_bridge_enabled() {
+                if was_enabled {
+                    apply_sf_saturation(0, dbg);
+                    was_enabled = false;
+                    if dbg {
+                        log_d("[ColorModeBridge] disabled; SF transform cleared");
+                    }
+                }
+                // No setting reads and no SF calls while disabled. Wake only
+                // occasionally to notice the opt-in property.
+                std::thread::sleep(std::time::Duration::from_millis(1000));
                 continue;
             }
+            was_enabled = true;
+            std::thread::sleep(std::time::Duration::from_millis(200));
             let Ok(output) = std::process::Command::new("/system/bin/settings")
                 .args(["get", "system", "display_color_mode"])
                 .output()
