@@ -18,15 +18,19 @@ pub fn dbg_on() -> bool {
 
 // main runner
 fn sf_saturation_matrix(s: f32) -> [f32; 16] {
+    // Column-major 4x4 for SurfaceFlinger. Row 0 is R' = M00*R + M01*G + M02*B,
+    // so column 0 is [M00, M10, M20]. The previous version put the luminance
+    // weights in the wrong columns, which rotated hue instead of changing only
+    // saturation.
     let rw = 0.2126f32;
     let gw = 0.7152f32;
     let bw = 0.0722f32;
     let inv = 1.0f32 - s;
     [
-        inv * rw + s, inv * gw,       inv * bw,       0.0,
-        inv * rw,     inv * gw + s,   inv * bw,       0.0,
-        inv * rw,     inv * gw,       inv * bw + s,   0.0,
-        0.0,          0.0,            0.0,            1.0,
+        s + inv * rw, inv * rw,     inv * rw,     0.0,
+        inv * gw,     s + inv * gw, inv * gw,     0.0,
+        inv * bw,     inv * bw,     s + inv * bw, 0.0,
+        0.0,          0.0,          0.0,          1.0,
     ]
 }
 
@@ -34,10 +38,10 @@ fn apply_sf_saturation(kind: i32, dbg: bool) {
     let saturation = match kind {
         1 => crate::properties::get_prop_float(crate::paths::vendor_colormode_sf_natural())
             .or_else(|| crate::properties::get_prop_float(crate::paths::persist_colormode_sf_natural()))
-            .unwrap_or(1.15f32),
+            .unwrap_or(1.25f32),
         2 => crate::properties::get_prop_float(crate::paths::vendor_colormode_sf_vivid())
             .or_else(|| crate::properties::get_prop_float(crate::paths::persist_colormode_sf_vivid()))
-            .unwrap_or(1.50f32),
+            .unwrap_or(1.70f32),
         _ => 1.0f32,
     };
 
@@ -188,7 +192,7 @@ pub fn run() {
         let mut last_mode = -1;
         let mut last_oplus_mode = -1;
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::thread::sleep(std::time::Duration::from_millis(200));
             if !crate::properties::colormode_bridge_enabled() {
                 continue;
             }
@@ -238,28 +242,12 @@ pub fn run() {
                 continue;
             }
             last_oplus_mode = oplus_mode;
+            // Apply the visible saturation change directly. Do not rewrite the
+            // setting: the Settings radio button owns 10/11/12 and must stay
+            // selected. The PQ-only translation is not needed for the UI effect.
             let sf_kind = match oplus_mode { 10 => Some(0), 11 => Some(1), 12 => Some(2), _ => None };
             if let Some(kind) = sf_kind {
                 apply_sf_saturation(kind, dbg);
-            }
-            let target = match oplus_mode {
-                10 => crate::properties::colormode_target(301),
-                11 => crate::properties::colormode_target(303),
-                12 => crate::properties::colormode_target(307),
-                _ => None,
-            };
-            if let Some(target) = target {
-                if target != oplus_mode {
-                    let _ = std::process::Command::new("/system/bin/settings")
-                        .args(["put", "secure", "oplus_customize_color_mode", &target.to_string()])
-                        .status();
-                    if dbg {
-                        log_d(&format!(
-                            "[ColorModeBridge] UI oplus mode={} -> {}",
-                            oplus_mode, target
-                        ));
-                    }
-                }
             }
         }
     });
