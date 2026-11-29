@@ -232,7 +232,7 @@ Settings writes AOSP `display_color_mode` values: `301` Standard, `303` Natural,
 
 The vendor tree must declare `oplus.software.display.colormode_support` and `oplus.software.display.mtkcolormode_support` in `oplus.product.display_features.xml`. Without the MTK flag, `OplusFeatureColorMode` uses its non-MTK path and crashes on the colour-management modes.
 
-This ROM's Screen colour mode screen writes `oplus_customize_color_mode` directly with `10` Standard, `11` Natural, and `12` Vivid. The HAL leaves those values untouched so the radio button stays selected. It applies a SurfaceFlinger saturation matrix instead: Standard clears the transform, Natural uses `colormode_sf_natural` (default `1.25`), and Vivid uses `colormode_sf_vivid` (default `1.70`). The matrix is the luminance-preserving saturation matrix in column-major order, so hue is unchanged.
+This ROM's Screen colour mode screen writes `oplus_customize_color_mode` directly with `10` Standard, `11` Natural, and `12` Vivid. The HAL leaves those values untouched so the radio button stays selected. It applies a SurfaceFlinger saturation matrix instead: Standard clears the transform, Natural uses `colormode_sf_natural` (default `0.625`), and Vivid uses `colormode_sf_vivid` (default `0.85`). Both are now below neutral, so they reduce saturation relative to Standard. The matrix is the luminance-preserving saturation matrix in column-major order, so hue is unchanged.
 
 The old version put the luminance weights in the wrong columns, which rotated hue and made Vivid look purple. The HAL polls the setting every `200 ms` so the effect follows the selection quickly.
 
