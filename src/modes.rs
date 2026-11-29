@@ -131,6 +131,7 @@ pub fn run() {
     // oplus_customize_color_mode. Mirror the mode so the OPlus PQ path runs.
     std::thread::spawn(move || {
         let mut last_mode = -1;
+        let mut last_oplus_mode = -1;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
             if !crate::properties::colormode_bridge_enabled() {
@@ -146,19 +147,55 @@ pub fn run() {
                 .trim()
                 .parse::<i32>()
                 .unwrap_or(-1);
-            if mode == last_mode {
+            if mode != last_mode {
+                last_mode = mode;
+                if let Some(target) = crate::properties::colormode_target(mode) {
+                    let _ = std::process::Command::new("/system/bin/settings")
+                        .args(["put", "secure", "oplus_customize_color_mode", &target.to_string()])
+                        .status();
+                    if dbg {
+                        log_d(&format!(
+                            "[ColorModeBridge] display_color_mode={} -> oplus_customize_color_mode={}",
+                            mode, target
+                        ));
+                    }
+                }
+            }
+
+            // This Settings screen writes oplus_customize_color_mode directly.
+            // Its colour-management values 10/11/12 are not handled by
+            // OplusFeatureColorMode, so translate them to the PQ modes.
+            let Ok(output2) = std::process::Command::new("/system/bin/settings")
+                .args(["get", "secure", "oplus_customize_color_mode"])
+                .output()
+            else {
+                continue;
+            };
+            let oplus_mode = String::from_utf8_lossy(&output2.stdout)
+                .trim()
+                .parse::<i32>()
+                .unwrap_or(-1);
+            if oplus_mode == last_oplus_mode {
                 continue;
             }
-            last_mode = mode;
-            if let Some(target) = crate::properties::colormode_target(mode) {
-                let _ = std::process::Command::new("/system/bin/settings")
-                    .args(["put", "secure", "oplus_customize_color_mode", &target.to_string()])
-                    .status();
-                if dbg {
-                    log_d(&format!(
-                        "[ColorModeBridge] display_color_mode={} -> oplus_customize_color_mode={}",
-                        mode, target
-                    ));
+            last_oplus_mode = oplus_mode;
+            let target = match oplus_mode {
+                10 => crate::properties::colormode_target(301),
+                11 => crate::properties::colormode_target(303),
+                12 => crate::properties::colormode_target(307),
+                _ => None,
+            };
+            if let Some(target) = target {
+                if target != oplus_mode {
+                    let _ = std::process::Command::new("/system/bin/settings")
+                        .args(["put", "secure", "oplus_customize_color_mode", &target.to_string()])
+                        .status();
+                    if dbg {
+                        log_d(&format!(
+                            "[ColorModeBridge] UI oplus mode={} -> {}",
+                            oplus_mode, target
+                        ));
+                    }
                 }
             }
         }

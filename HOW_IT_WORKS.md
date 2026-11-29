@@ -232,4 +232,6 @@ Settings writes AOSP `display_color_mode` values: `301` Standard, `303` Natural,
 
 The vendor tree must declare `oplus.software.display.colormode_support` and `oplus.software.display.mtkcolormode_support` in `oplus.product.display_features.xml`. Without the MTK flag, `OplusFeatureColorMode` uses its non-MTK path and crashes on the colour-management modes.
 
-The three target values can be changed with `colormode_standard`, `colormode_natural`, and `colormode_vivid`. Set `colormode_bridge=0` to stop the mirror.
+This ROM's Screen colour mode screen writes `oplus_customize_color_mode` directly with `10` Standard, `11` Natural, and `12` Vivid. `OplusFeatureColorMode` treats those as unrecognized. The bridge translates `10/11/12` into the three target values so PQ runs.
+
+The three target values can be changed with `colormode_standard`, `colormode_natural`, and `colormode_vivid`. Set `colormode_bridge=0` to stop the mirror. The vendor build.prop also sets `ro.oplus.multiple.colormode=1`, `ro.oplus.four.colormode=1`, and `ro.vendor.mtk_pq_color_mode=4`. PQ JNI checks the first two before calling the HAL.
