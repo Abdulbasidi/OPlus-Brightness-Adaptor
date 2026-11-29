@@ -38,17 +38,17 @@ fn apply_sf_saturation(kind: i32, dbg: bool) {
     let saturation = match kind {
         1 => crate::properties::get_prop_float(crate::paths::vendor_colormode_sf_natural())
             .or_else(|| crate::properties::get_prop_float(crate::paths::persist_colormode_sf_natural()))
-            .unwrap_or(0.625f32),
+            .unwrap_or(1.20f32),
         2 => crate::properties::get_prop_float(crate::paths::vendor_colormode_sf_vivid())
             .or_else(|| crate::properties::get_prop_float(crate::paths::persist_colormode_sf_vivid()))
-            .unwrap_or(0.85f32),
+            .unwrap_or(1.25f32),
         _ => 1.0f32,
     };
 
     let mut args: Vec<String> = vec![
         "call".into(), "SurfaceFlinger".into(), "1015".into(), "i32".into(),
     ];
-    if kind == 0 {
+    if saturation <= 1.01f32 {
         args.push("0".into());
     } else {
         args.push("1".into());
