@@ -30,6 +30,10 @@ pub(crate) fn vendor_colormode_natural() -> &'static str { "persist.vendor.riani
 pub(crate) fn persist_colormode_natural() -> &'static str { "persist.sys.rianixia.colormode_natural" }
 pub(crate) fn vendor_colormode_vivid() -> &'static str { "persist.vendor.rianixia.colormode_vivid" }
 pub(crate) fn persist_colormode_vivid() -> &'static str { "persist.sys.rianixia.colormode_vivid" }
+pub(crate) fn vendor_colormode_sf_natural() -> &'static str { "persist.vendor.rianixia.colormode_sf_natural" }
+pub(crate) fn persist_colormode_sf_natural() -> &'static str { "persist.sys.rianixia.colormode_sf_natural" }
+pub(crate) fn vendor_colormode_sf_vivid() -> &'static str { "persist.vendor.rianixia.colormode_sf_vivid" }
+pub(crate) fn persist_colormode_sf_vivid() -> &'static str { "persist.sys.rianixia.colormode_sf_vivid" }
 
 // Raw backlight level (1..max_hw_brightness) to hold while the panel is in
 // DOZE / AOD. Unset means the panel minimum (hw_min).

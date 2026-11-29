@@ -234,4 +234,6 @@ The vendor tree must declare `oplus.software.display.colormode_support` and `opl
 
 This ROM's Screen colour mode screen writes `oplus_customize_color_mode` directly with `10` Standard, `11` Natural, and `12` Vivid. `OplusFeatureColorMode` treats those as unrecognized. The bridge translates `10/11/12` into the three target values so PQ runs.
 
-The three target values can be changed with `colormode_standard`, `colormode_natural`, and `colormode_vivid`. Set `colormode_bridge=0` to stop the mirror. The vendor build.prop also sets `ro.oplus.multiple.colormode=1`, `ro.oplus.four.colormode=1`, and `ro.vendor.mtk_pq_color_mode=4`. PQ JNI checks the first two before calling the HAL.
+The three target values can be changed with `colormode_standard`, `colormode_natural`, and `colormode_vivid`. Set `colormode_bridge=0` to stop the mirror. The vendor build.prop also sets `ro.oplus.multiple.colormode=1` and `ro.oplus.four.colormode=1`. PQ JNI checks both before calling the HAL. `vendor/etc/cust_color.xml` entries `Index_15`, `Index_16`, and `Index_17` hold the Standard, Natural, and Vivid tuning tables. This port uses stronger saturation values in those three entries so the modes are visibly different.
+
+The HAL runs as root, matching `vendor-rianixia-aio-controller`. That is required for both secure-setting writes and the SurfaceFlinger colour-transaction path. A direct SurfaceFlinger saturation matrix was also attempted, but HWC reports `identity=1` for the submitted matrix on this port, so it does not change the visible output.

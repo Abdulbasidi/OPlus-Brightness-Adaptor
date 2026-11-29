@@ -17,6 +17,61 @@ pub fn dbg_on() -> bool {
 }
 
 // main runner
+fn sf_saturation_matrix(s: f32) -> [f32; 16] {
+    let rw = 0.2126f32;
+    let gw = 0.7152f32;
+    let bw = 0.0722f32;
+    let inv = 1.0f32 - s;
+    [
+        inv * rw + s, inv * gw,       inv * bw,       0.0,
+        inv * rw,     inv * gw + s,   inv * bw,       0.0,
+        inv * rw,     inv * gw,       inv * bw + s,   0.0,
+        0.0,          0.0,            0.0,            1.0,
+    ]
+}
+
+fn apply_sf_saturation(kind: i32, dbg: bool) {
+    let saturation = match kind {
+        1 => crate::properties::get_prop_float(crate::paths::vendor_colormode_sf_natural())
+            .or_else(|| crate::properties::get_prop_float(crate::paths::persist_colormode_sf_natural()))
+            .unwrap_or(1.15f32),
+        2 => crate::properties::get_prop_float(crate::paths::vendor_colormode_sf_vivid())
+            .or_else(|| crate::properties::get_prop_float(crate::paths::persist_colormode_sf_vivid()))
+            .unwrap_or(1.50f32),
+        _ => 1.0f32,
+    };
+
+    let mut args: Vec<String> = vec![
+        "call".into(), "SurfaceFlinger".into(), "1015".into(), "i32".into(),
+    ];
+    if saturation <= 1.01f32 {
+        args.push("0".into());
+    } else {
+        args.push("1".into());
+        for value in sf_saturation_matrix(saturation) {
+            args.push("f".into());
+            args.push(format!("{:.4}", value));
+        }
+    }
+    let output = std::process::Command::new("/system/bin/service")
+        .args(&args)
+        .output();
+    if dbg {
+        match output {
+            Ok(ref result) => log_d(&format!(
+                "[ColorModeBridge] SF cmd={} stdout={} stderr={}",
+                args.join(" "),
+                String::from_utf8_lossy(&result.stdout).trim(),
+                String::from_utf8_lossy(&result.stderr).trim()
+            )),
+            Err(ref err) => log_d(&format!(
+                "[ColorModeBridge] SF cmd={} error={}",
+                args.join(" "), err
+            )),
+        }
+    }
+}
+
 pub fn run() {
     let dbg = dbg_on();
     // Diagnostic modes are dev-only: the argument alone must not trigger them
@@ -149,6 +204,10 @@ pub fn run() {
                 .unwrap_or(-1);
             if mode != last_mode {
                 last_mode = mode;
+                let sf_kind = match mode { 301 => Some(0), 303 => Some(1), 307 => Some(2), _ => None };
+                if let Some(kind) = sf_kind {
+                    apply_sf_saturation(kind, dbg);
+                }
                 if let Some(target) = crate::properties::colormode_target(mode) {
                     let _ = std::process::Command::new("/system/bin/settings")
                         .args(["put", "secure", "oplus_customize_color_mode", &target.to_string()])
@@ -179,6 +238,10 @@ pub fn run() {
                 continue;
             }
             last_oplus_mode = oplus_mode;
+            let sf_kind = match oplus_mode { 10 => Some(0), 11 => Some(1), 12 => Some(2), _ => None };
+            if let Some(kind) = sf_kind {
+                apply_sf_saturation(kind, dbg);
+            }
             let target = match oplus_mode {
                 10 => crate::properties::colormode_target(301),
                 11 => crate::properties::colormode_target(303),
