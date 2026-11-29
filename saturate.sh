@@ -1,113 +1,104 @@
 #!/bin/bash
-# Quick live saturation tester for xia_display_adaptor.
+# Set SurfaceFlinger saturation directly as root. No HAL, no properties, no
+# mode changes -- the colour changes on screen immediately.
 #
-#   ./saturate.sh 1.20            set Natural to 1.20 and show it
-#   ./saturate.sh 1.25 vivid      set Vivid to 1.25 and show it
-#   ./saturate.sh 1.25 both       set both to 1.25, show each
-#   ./saturate.sh status          print current values / SF matrix
-#   ./saturate.sh reset           clear overrides, back to Standard
-#
-# No rebuild or flash: the HAL reads these props when the colour mode changes.
+#   ./saturate.sh 1.20                 apply saturation 1.20
+#   ./saturate.sh compare 1.20 1.25 3  A/B flip, 3s each
+#   ./saturate.sh reset                clear the transform (standard)
+#   ./saturate.sh status               show the current matrix
 set -euo pipefail
-
-NAT_KEY=persist.vendor.rianixia.colormode_sf_natural
-NAT_FB=persist.sys.rianixia.colormode_sf_natural
-VIV_KEY=persist.vendor.rianixia.colormode_sf_vivid
-VIV_FB=persist.sys.rianixia.colormode_sf_vivid
-MODE_KEY=oplus_customize_color_mode
 
 ADB=(adb)
 [[ -n "${DEVICE:-}" ]] && ADB+=(-s "$DEVICE")
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") VALUE [natural|vivid|both]
-       $(basename "$0") [status|reset]
+Usage: $(basename "$0") VALUE
+       $(basename "$0") compare [NAT] [VIV] [SECONDS]
+       $(basename "$0") [reset|status]
 
-VALUE is a positive saturation number (1.0 = neutral, above 1.0 adds colour).
-Default mode is natural. DEVICE=<serial> selects a specific phone.
+VALUE: 1.0 = neutral, above 1.0 adds colour. DEVICE=<serial> picks a phone.
+Screencap will not show it; the transform happens at HWC/panel stage.
 EOF
 }
 
-adbsh()  { "${ADB[@]}" shell "$@"; }
-getprop() { adbsh getprop "$1" | tr -d '\r'; }
-setprop() { adbsh setprop "$1" "$2"; }
-getmode() { adbsh settings get secure "$MODE_KEY" | tr -d '\r'; }
-setmode() { adbsh settings put secure "$MODE_KEY" "$1"; }
 matrix() {
-    adbsh dumpsys SurfaceFlinger 2>/dev/null | tr -d '\r' \
+    "${ADB[@]}" shell dumpsys SurfaceFlinger 2>/dev/null | tr -d '\r' \
         | grep -m1 -oE 'colorTransformMatrix=\[\[[^]]*' || true
 }
 
-status() {
-    echo "natural: $(getprop "$NAT_KEY")  (fallback $(getprop "$NAT_FB"))"
-    echo "vivid:   $(getprop "$VIV_KEY")  (fallback $(getprop "$VIV_FB"))"
-    echo "mode:    $(getmode)  (10=Standard 11=Natural 12=Vivid)"
-    echo "SF:      $(matrix)"
+# Luminance-preserving saturation matrix, same as the HAL uses.
+matrix_values() {
+    awk -v s="$1" 'BEGIN {
+        rw=0.2126; gw=0.7152; bw=0.0722; inv=1-s;
+        printf "%.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n",
+          s+inv*rw, inv*rw, inv*rw, 0,
+          inv*gw, s+inv*gw, inv*gw, 0,
+          inv*bw, inv*bw, s+inv*bw, 0,
+          0, 0, 0, 1
+    }'
 }
 
-# The HAL re-applies only when oplus_customize_color_mode changes, so bounce
-# through Standard before showing the mode under test.
+apply() {
+    local s=$1 cmd val
+    if awk -v v="$s" 'BEGIN { exit !(v > 0.999 && v < 1.001) }'; then
+        cmd="service call SurfaceFlinger 1015 i32 0"
+    else
+        cmd="service call SurfaceFlinger 1015 i32 1"
+        for val in $(matrix_values "$s"); do cmd="$cmd f $val"; done
+    fi
+    "${ADB[@]}" shell "$cmd" >/dev/null
+}
+
 show() {
-    local target=$1 label=$2
-    setmode 10
-    sleep 1
-    setmode "$target"
-    sleep 2
-    printf '%-8s mode=%s  %s\n' "$label" "$(getmode)" "$(matrix)"
+    apply "$1"
+    sleep "${2:-2}"
+    printf 's=%-6s %s\n' "$1" "$(matrix)"
+}
+
+is_float() {
+    [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v v="$1" 'BEGIN { exit !(v > 0) }'
 }
 
 "${ADB[@]}" get-state >/dev/null
 
 case "${1:-}" in
     ""|-h|--help)
-        status
+        printf 'SF: %s\n' "$(matrix)"
         usage
         ;;
     status)
-        status
+        printf 'SF: %s\n' "$(matrix)"
         ;;
     reset)
-        setprop "$NAT_KEY" ""
-        setprop "$NAT_FB" ""
-        setprop "$VIV_KEY" ""
-        setprop "$VIV_FB" ""
-        setmode 10
-        sleep 1
-        echo "overrides cleared; compiled defaults restored"
-        status
+        apply 1.0
+        echo "transform cleared"
+        ;;
+    compare)
+        n=${2:-1.20}
+        v=${3:-1.25}
+        d=${4:-3}
+        if ! is_float "$n" || ! is_float "$v"; then
+            echo "usage: compare [NAT] [VIV] [SECONDS]" >&2
+            exit 2
+        fi
+        if ! [[ "$d" =~ ^[0-9]+$ ]] || (( d < 1 )); then
+            echo "SECONDS must be a positive integer" >&2
+            exit 2
+        fi
+        cycles=${CYCLES:-4}
+        echo "A/B: $n <-> $v, ${d}s each, $cycles pairs"
+        for ((i = 1; i <= cycles; i++)); do
+            show "$n" "$d"
+            show "$v" "$d"
+        done
         ;;
     *)
-        value=$1
-        if ! [[ "$value" =~ ^[0-9]+([.][0-9]+)?$ ]] || ! awk -v v="$value" 'BEGIN { exit !(v > 0) }'; then
-            echo "invalid saturation value: $value" >&2
+        if ! is_float "$1"; then
+            echo "invalid value: $1" >&2
             usage >&2
             exit 2
         fi
-        case "${2:-natural}" in
-            11|natural)
-                setprop "$NAT_KEY" "$value"
-                setprop "$NAT_FB" "$value"
-                show 11 Natural
-                ;;
-            12|vivid)
-                setprop "$VIV_KEY" "$value"
-                setprop "$VIV_FB" "$value"
-                show 12 Vivid
-                ;;
-            both)
-                setprop "$NAT_KEY" "$value"
-                setprop "$NAT_FB" "$value"
-                setprop "$VIV_KEY" "$value"
-                setprop "$VIV_FB" "$value"
-                show 11 Natural
-                show 12 Vivid
-                ;;
-            *)
-                echo "unknown mode: $2" >&2
-                usage >&2
-                exit 2
-                ;;
-        esac
+        show "$1"
         ;;
 esac
