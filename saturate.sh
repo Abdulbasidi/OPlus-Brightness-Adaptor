@@ -52,7 +52,7 @@ apply() {
 
 show() {
     apply "$1"
-    sleep "${2:-2}"
+    if (( ${2:-0} > 0 )); then sleep "$2"; fi
     printf 's=%-6s %s\n' "$1" "$(matrix)"
 }
 
