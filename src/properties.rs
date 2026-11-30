@@ -187,10 +187,19 @@ pub(crate) fn read_doze_brightness() -> Option<i32> {
 /// every maximum-slider position.
 pub(crate) const RUBY_FACTORY_MAX: i32 = 2047;
 
+/// Default AOD/doze backlight on ruby. The panel has no MI doze operation, so
+/// AOD is ordinary content at a low backlight. `hw_min` (1) is almost black;
+/// 120/2047 is about 6% of the normal ceiling, in the same range the
+/// `Yamada-OBright` AOD helper uses. `doze_brightness` overrides it.
+pub(crate) const RUBY_DOZE_LEVEL: i32 = 120;
+
 /// True for the `ruby` device family (Redmi Note 12 Pro/Pro+/Discovery 5G and
 /// the `rubyx`/`rubyplus` variants).
+///
+/// A ColorOS port can keep the donor's product properties, so the MI panel
+/// name is used as a fallback. The m16 panel is unique to the ruby family.
 pub(crate) fn is_ruby_device() -> bool {
-    [
+    if [
         "ro.product.device",
         "ro.product.vendor.device",
         "ro.product.odm.device",
@@ -198,11 +207,22 @@ pub(crate) fn is_ruby_device() -> bool {
     .into_iter()
     .filter_map(get_prop)
     .any(|value| is_ruby_device_name(&value))
+    {
+        return true;
+    }
+
+    std::fs::read_to_string(crate::paths::panel_info_path())
+        .map(|value| is_ruby_panel_info(&value))
+        .unwrap_or(false)
 }
 
 pub(crate) fn is_ruby_device_name(raw: &str) -> bool {
     let name = raw.trim().to_ascii_lowercase();
     name.starts_with("ruby")
+}
+
+pub(crate) fn is_ruby_panel_info(raw: &str) -> bool {
+    raw.to_ascii_lowercase().contains("m16_42_0d_0a")
 }
 
 /// Keep the normal slider inside the factory range on ruby unless the user
@@ -264,6 +284,16 @@ mod tests {
         assert!(is_ruby_device_name("rubyplus"));
         assert!(!is_ruby_device_name("rubens"));
         assert!(!is_ruby_device_name("m16_42_0d_0a"));
+    }
+
+    #[test]
+    fn ruby_panel_info_is_recognised() {
+        assert!(is_ruby_panel_info(
+            "panel_name=dsi_m16_42_0d_0a_dsc_vdo\n"
+        ));
+        assert!(is_ruby_panel_info("M16_42_0D_0A"));
+        assert!(!is_ruby_panel_info("panel_name=dsi_m16_36_02_0b_dsc_vdo"));
+        assert!(!is_ruby_panel_info(""));
     }
 
     #[test]

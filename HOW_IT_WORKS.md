@@ -207,7 +207,7 @@ The binary needs `0755`. The init rc and VINTF manifest need `0644`.
 
 `obright_min` also sets the low end of the injected lookup table as `obright_min / obright_max`. Without this, the vendor OOS brightness table can keep the panel around 160 to 280 even when `obright_min=10`.
 
-`doze_brightness` is a raw backlight level used while the panel is in DOZE or AOD. Unset means the panel minimum. A watchdog reapplies it every 100 ms, so DisplayPowerController writes do not override it.
+`doze_brightness` is a raw backlight level used while the panel is in DOZE or AOD. Unset means the panel minimum, except on ruby where it defaults to `120/2047` because the m16 panel has no MI doze operation and `hw_min` would leave the AOD almost black. A watchdog reapplies it every 100 ms, so DisplayPowerController writes do not override it.
 
 ### AOD switches
 

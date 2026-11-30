@@ -29,8 +29,9 @@ unless you explicitly set `persist.sys.rianixia.obright_max=4095`.
 
 AOD is driven through `lcd-backlight`; the ColorOS 17 `m16_42_0d_0a` panel does
 not implement the MI `set_doze_brightness` operation, so the `mi_display` doze
-node is not a raw brightness control. Install, verification and tuning steps
-are in [RUBY_COLOROS17.md](RUBY_COLOROS17.md).
+node is not a raw brightness control. The ruby default doze level is `120/2047`
+(`persist.sys.rianixia.doze_brightness` overrides it). Install, verification and
+tuning steps are in [RUBY_COLOROS17.md](RUBY_COLOROS17.md).
 
 ## Settings
 

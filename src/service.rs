@@ -87,6 +87,8 @@ pub struct Inner {
     pub sysfs_fd: Option<i32>,
     pub persistence_path: Option<PathBuf>,
     pub hook_signal: Arc<HookSignal>,
+    /// Cached at startup so the 10 Hz doze watchdog does not re-read sysfs.
+    pub is_ruby: bool,
 }
 
 impl Inner {
@@ -174,12 +176,22 @@ impl Inner {
             || state == crate::constants::SCREEN_STATE_OFF_AOD
     }
 
-    /// Backlight level to hold while dozing. Defaults to the panel minimum;
+    /// Backlight level to hold while dozing.
+    ///
     /// `persist.vendor.rianixia.doze_brightness` (or the `persist.sys.` alias)
-    /// overrides it with a raw backlight value.
+    /// overrides it with a raw backlight value. Without it, ruby uses
+    /// [`crate::properties::RUBY_DOZE_LEVEL`] because its panel has no MI doze
+    /// operation and `hw_min` would leave the AOD almost black. Other panels
+    /// keep the historical panel-minimum default.
     pub fn doze_level(&self) -> i32 {
         crate::properties::read_doze_brightness()
-            .unwrap_or_else(|| self.hw_min())
+            .unwrap_or_else(|| {
+                if self.is_ruby {
+                    crate::properties::RUBY_DOZE_LEVEL
+                } else {
+                    self.hw_min()
+                }
+            })
             .clamp(1, self.hw_max().max(1))
     }
 
@@ -469,6 +481,7 @@ impl PanelService {
             sysfs_fd,
             persistence_path,
             hook_signal: Arc::new(HookSignal::new()),
+            is_ruby: crate::properties::is_ruby_device(),
         });
         (Self { inner: Arc::clone(&inner) }, inner)
     }

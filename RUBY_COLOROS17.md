@@ -2,7 +2,7 @@
 
 This port is a good fit for the adaptor. The panel path, the OPlus raw
 brightness range and the AIDL service all match what the HAL already expects;
-the only device-specific part is the panel's HBM boundary.
+the device-specific parts are the panel's HBM boundary and its AOD level.
 
 ## Hardware facts used here
 
@@ -23,7 +23,9 @@ The ColorOS 17 framework still talks to
 ## What the adaptor does on ruby
 
 - It detects the `ruby` device family from `ro.product.device` /
-  `ro.product.vendor.device`.
+  `ro.product.vendor.device`; a ColorOS port that keeps donor product
+  properties is still recognised by the `m16_42_0d_0a` name in
+  `/sys/class/mi_display/disp-DSI-0/panel_info`.
 - It reads `max_brightness = 4095`, but caps the normal slider mapping at the
   factory maximum `2047`. Without this cap every maximum-slider position would
   enter HBM (about 900 nits), which is not what the stock panel curve does.
@@ -33,7 +35,9 @@ The ColorOS 17 framework still talks to
 - AOD/doze is driven through `lcd-backlight`. The `m16_42_0d_0a` panel in the
   ColorOS 17 kernel does not implement the MI `set_doze_brightness` operation,
   so `/sys/class/mi_display/.../doze_brightness` is a no-op and the HAL must
-  not use it as a brightness value.
+  not use it as a brightness value. On ruby the default doze level is
+  `120/2047` instead of the panel minimum `1`, which would leave the AOD almost
+  black; `persist.sys.rianixia.doze_brightness` overrides it.
 - The GUI/HWC hook still performs the last-mile write, because ColorOS forces
   the SurfaceControl path and the ported composer may not apply the float
   itself.
@@ -84,7 +88,8 @@ adb shell setprop persist.sys.rianixia.obright_max 1600
 # warning: higher power draw and heat; use only if you need the extra nits
 adb shell setprop persist.sys.rianixia.obright_max 4095
 
-# AOD level, raw 1..2047 (try 60..160 if AOD is too dark)
+# AOD level, raw 1..2047. Default on ruby is 120 (about 6% of the normal max);
+# raise it if the AOD is too dark, lower it if it is too bright.
 adb shell setprop persist.sys.rianixia.doze_brightness 120
 
 adb shell stop xia.display.adaptor && adb shell start xia.display.adaptor

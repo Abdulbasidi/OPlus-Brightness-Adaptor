@@ -5,6 +5,7 @@ pub(crate) fn min_bright_path() -> &'static str { "/sys/class/leds/lcd-backlight
 pub(crate) fn max_bright_path() -> &'static str { "/sys/class/leds/lcd-backlight/max_hw_brightness" }
 pub(crate) fn max_bright_fallback_path() -> &'static str { "/sys/class/leds/lcd-backlight/max_brightness" }
 pub(crate) fn bright_path() -> &'static str { "/sys/class/leds/lcd-backlight/brightness" }
+pub(crate) fn panel_info_path() -> &'static str { "/sys/class/mi_display/disp-DSI-0/panel_info" }
 pub(crate) fn log_tag() -> &'static str { "Xia-DisplayAdaptor" }
 pub(crate) fn persist_dbg() -> &'static str { "persist.sys.rianixia.debug" }
 pub(crate) fn vendor_dbg() -> &'static str { "persist.vendor.rianixia.debug" }
