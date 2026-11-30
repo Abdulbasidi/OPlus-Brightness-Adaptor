@@ -111,15 +111,29 @@ not visible to the HAL.
 1. Check that the framework is actually calling the HAL:
    `adb logcat -s Xia-DisplayAdaptor` should show `O_BRIGHTNESS` sets when the
    slider moves.
-2. Check SELinux denials:
+2. Check whether the hook installed and which limits it found:
+   `adb logcat -d -s Xia-DisplayAdaptor | grep -E "Detected|Hook|apply_brightness"`.
+   A working ruby install reports `max=2047`, then `Hook installed` for
+   `system_server`. `Hook install failed: PermissionDenied` means the vendor
+   sepolicy does not let the HAL ptrace `system_server`; check step 3.
+3. Check SELinux denials:
    `adb shell dmesg | grep -i "avc: denied"`.
-   The service needs write access to `lcd-backlight` and ptrace access to
-   `system_server`/the composer.
-3. Verify that no donor OPlus display-feature service is registered for the
-   same interface.
-4. Try writing the node directly as root to separate a kernel problem from a
+   The service needs write access to `lcd-backlight`, read access to
+   `mi_display/.../panel_info`, and ptrace access to `system_server`/the
+   composer. If the port ships an enforcing vendor policy, add those rules or
+   test with the vendor domain permissive first.
+4. Check the composer's own brightness support:
+   `adb shell dumpsys SurfaceFlinger | grep -i brightness`.
+   If the port's composer reports support and writes the node itself, the GUI
+   hook is not needed and may double-scale. In that case remove the adaptor, or
+   use the HWC hook instead of the GUI hook.
+5. Verify that no donor OPlus display-feature service is registered for the
+   same interface: `adb shell service list | grep -i displaypanelfeature`.
+6. Try writing the node directly as root to separate a kernel problem from a
    framework problem:
    `adb shell su -c 'echo 1200 > /sys/class/leds/lcd-backlight/brightness'`.
+   The panel should visibly change; if it does not, the kernel side or the
+   panel driver is the problem, not the HAL.
 
 ## Known limits
 
