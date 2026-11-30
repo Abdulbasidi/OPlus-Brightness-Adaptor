@@ -11,6 +11,16 @@ env:
   ANDROID_NDK_VERSION: r28c
 
 jobs:
+  test-host:
+    name: Rust host tests
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Run unit tests
+      run: cargo test --lib
+
   build-android:
     name: Rust Android Build
     runs-on: ubuntu-latest
@@ -70,6 +80,7 @@ jobs:
         cp manifest_rianixia_displaypanelfeature_aidl.xml release/vendor/etc/vintf/manifest/
         cp LICENSE release/
         cp README.md release/
+        cp RUBY_COLOROS17.md release/
 
     - name: Upload Release Folder as Artifact
       uses: actions/upload-artifact@v4

@@ -630,11 +630,14 @@ pub(crate) fn discover_backlight_with(
         if !std::path::Path::new(&node).exists() {
             continue;
         }
-        let max = prop_max
-            .filter(|v| *v > 0)
+        let override_max = prop_max.filter(|v| *v > 0);
+        let detected_max = override_max
             .or_else(|| crate::utils::read_file_int(&format!("{}/max_hw_brightness", dir)).filter(|v| *v > 0))
             .or_else(|| crate::utils::read_file_int(&format!("{}/max_brightness", dir)).filter(|v| *v > 0))
             .unwrap_or(511);
+        // ruby's 12-bit node reaches 4095, but >2047 is HBM. Cap the normal
+        // level to the panel's factory maximum unless obright_max is explicit.
+        let max = crate::properties::clamp_detected_max(detected_max, override_max.is_some());
         let min = prop_min
             .filter(|v| *v > 0)
             .or_else(|| crate::utils::read_file_int(&format!("{}/min_brightness", dir)).filter(|v| *v > 0))

@@ -95,6 +95,13 @@ Different display panels vary widely in their hardware dynamic range:
 - 11-bit panels: `hw_max = 2047`
 - 12-bit hardware-backlight panels (typically IPS LCD with high-resolution LED driver chips): `hw_max = 4096`
 
+The Redmi Note 12 Pro 5G (`ruby`, `m16_42_0d_0a` AMOLED) is a special case: the
+LED node is 12-bit (`max_brightness = 4095`), but the panel's factory maximum is
+`2047` and every level above it enables HBM. The adaptor detects the `ruby`
+device family and caps the normal mapping at `2047` unless
+`obright_max` is explicitly set. This keeps the top of the normal slider at
+500 nits instead of entering HBM at every maximum-slider position.
+
 ### The Double-Compounding Problem
 
 `DisplayPowerController` already turns the linear slider into a non-linear float called `s0`:
@@ -200,7 +207,7 @@ The binary needs `0755`. The init rc and VINTF manifest need `0644`.
 
 `obright_min` also sets the low end of the injected lookup table as `obright_min / obright_max`. Without this, the vendor OOS brightness table can keep the panel around 160 to 280 even when `obright_min=10`.
 
-`doze_brightness` is a raw backlight level used while the panel is in DOZE or AOD. Unset means the panel minimum. A watchdog reapplies it every 100 ms, so DisplayPowerController writes do not override it.
+`doze_brightness` is a raw backlight level used while the panel is in DOZE or AOD. Unset means the panel minimum, except on ruby where it defaults to `120/2047` because the m16 panel has no MI doze operation and `hw_min` would leave the AOD almost black. A watchdog reapplies it every 100 ms, so DisplayPowerController writes do not override it.
 
 ### AOD switches
 

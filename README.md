@@ -20,6 +20,19 @@ Set the binary to `0755` and the two config files to `0644`. Keep the stock Medi
 
 If your repacker needs a file context entry, see [HOW_IT_WORKS.md](HOW_IT_WORKS.md).
 
+## Redmi Note 12 Pro 5G (`ruby`) on ColorOS 17
+
+The adaptor auto-detects `ruby` and maps the ColorOS `222..8191` slider range
+onto the panel's factory range `1..2047`. The kernel backlight node is 12-bit
+(`max_brightness=4095`) but levels above `2047` are HBM, so they are reserved
+unless you explicitly set `persist.sys.rianixia.obright_max=4095`.
+
+AOD is driven through `lcd-backlight`; the ColorOS 17 `m16_42_0d_0a` panel does
+not implement the MI `set_doze_brightness` operation, so the `mi_display` doze
+node is not a raw brightness control. The ruby default doze level is `120/2047`
+(`persist.sys.rianixia.doze_brightness` overrides it). Install, verification and
+tuning steps are in [RUBY_COLOROS17.md](RUBY_COLOROS17.md).
+
 ## Settings
 
 Each property takes `1` to turn it on and `0` to turn it off unless noted.
