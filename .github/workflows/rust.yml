@@ -11,6 +11,16 @@ env:
   ANDROID_NDK_VERSION: r28c
 
 jobs:
+  test-host:
+    name: Rust host tests
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Run unit tests
+      run: cargo test --lib
+
   build-android:
     name: Rust Android Build
     runs-on: ubuntu-latest
