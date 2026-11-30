@@ -62,7 +62,7 @@ pub(crate) fn get_max_brightness(dbg: bool) -> i32 {
         .or_else(|| read_file_int(max_bright_fallback_path()));
 
     match detected {
-        Some(val) if val > 0 => val,
+        Some(val) if val > 0 => crate::properties::clamp_detected_max(val, false),
         _ => {
             if dbg {
                 log_d("[DisplayAdaptor] Failed to detect hw_max, using default 511");

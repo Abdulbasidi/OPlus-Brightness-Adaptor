@@ -180,6 +180,49 @@ pub(crate) fn read_doze_brightness() -> Option<i32> {
     .find(|&v| v > 0)
 }
 
+/// The m16 panel used on the Redmi Note 12 Pro 5G (`ruby`) exposes a 12-bit
+/// backlight node (`max_brightness = 4095`), but 2048 and above switch the
+/// panel into HBM. 2047 is the factory (normal) maximum, so the adaptor maps
+/// the OPlus slider range onto 1..2047 by default instead of driving HBM at
+/// every maximum-slider position.
+pub(crate) const RUBY_FACTORY_MAX: i32 = 2047;
+
+/// True for the `ruby` device family (Redmi Note 12 Pro/Pro+/Discovery 5G and
+/// the `rubyx`/`rubyplus` variants).
+pub(crate) fn is_ruby_device() -> bool {
+    [
+        "ro.product.device",
+        "ro.product.vendor.device",
+        "ro.product.odm.device",
+    ]
+    .into_iter()
+    .filter_map(get_prop)
+    .any(|value| is_ruby_device_name(&value))
+}
+
+pub(crate) fn is_ruby_device_name(raw: &str) -> bool {
+    let name = raw.trim().to_ascii_lowercase();
+    name.starts_with("ruby")
+}
+
+/// Keep the normal slider inside the factory range on ruby unless the user
+/// explicitly overrides `obright_max` (or the node itself is already 11-bit).
+pub(crate) fn clamp_detected_max(detected: i32, override_present: bool) -> i32 {
+    clamp_detected_max_for(detected, override_present, is_ruby_device())
+}
+
+pub(crate) fn clamp_detected_max_for(
+    detected: i32,
+    override_present: bool,
+    is_ruby: bool,
+) -> i32 {
+    if !override_present && is_ruby && detected > RUBY_FACTORY_MAX {
+        RUBY_FACTORY_MAX
+    } else {
+        detected
+    }
+}
+
 pub(crate) fn read_override_node() -> Option<String> {
     [
         crate::paths::vendor_obright_node(),
@@ -211,5 +254,24 @@ mod tests {
         assert!(is_truthy("1"));
         assert!(!is_truthy("false"));
         assert!(!is_truthy("0"));
+    }
+
+    #[test]
+    fn ruby_device_names_are_recognised() {
+        assert!(is_ruby_device_name("ruby"));
+        assert!(is_ruby_device_name(" ruby \n"));
+        assert!(is_ruby_device_name("rubyx"));
+        assert!(is_ruby_device_name("rubyplus"));
+        assert!(!is_ruby_device_name("rubens"));
+        assert!(!is_ruby_device_name("m16_42_0d_0a"));
+    }
+
+    #[test]
+    fn ruby_factory_max_caps_the_12_bit_node() {
+        assert_eq!(clamp_detected_max_for(4095, false, true), RUBY_FACTORY_MAX);
+        assert_eq!(clamp_detected_max_for(4095, true, true), 4095);
+        assert_eq!(clamp_detected_max_for(2047, false, true), 2047);
+        assert_eq!(clamp_detected_max_for(4095, false, false), 4095);
+        assert_eq!(clamp_detected_max_for(511, false, true), 511);
     }
 }
