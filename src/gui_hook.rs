@@ -25,6 +25,7 @@ extern "C" {
 }
 
 const PTRACE_DETACH: std::os::raw::c_int = 17;
+const NR_CLOSE: u64 = 57;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetBrightnessAbi {
@@ -363,72 +364,28 @@ fn already_patched(tid: i32, target: &GuiTarget) -> Option<u64> {
     }
 }
 
+fn branch_targets_reachable(target: &GuiTarget, page: u64) -> bool {
+    encode_branch(target.get_support, page + STUB_SUPPORT as u64).is_some()
+        && encode_branch(target.set_brightness, page + STUB_SET as u64).is_some()
+        && target
+            .set_power_mode
+            .map(|p| encode_branch(p, page + STUB_POWER as u64).is_some())
+            .unwrap_or(true)
+}
+
 fn map_pages(
     tid: i32,
     svc: u64,
     target: &GuiTarget,
     hint: u64,
 ) -> io::Result<(u64, u64)> {
-    let regs = crate::hwc_hook::get_regs(tid)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "cannot read registers"))?;
     let path = target.lib_path.as_bytes();
-    if path.len() >= 512 {
+    if path.len() >= 256 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "library path too long"));
     }
-    let path_addr = regs.sp - 1024;
-    if !poke_bytes(tid, path_addr, path) || !poke32(tid, path_addr + path.len() as u64, 0) {
-        return Err(io::Error::new(io::ErrorKind::Other, "stack path write failed"));
-    }
 
-    let lib_fd = remote_syscall(
-        tid,
-        svc,
-        NR_OPENAT,
-        [AT_FDCWD, path_addr, O_RDONLY_CLOEXEC, 0, 0, 0],
-    )
-    .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "remote openat failed"))? as i64;
-    if lib_fd < 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("remote openat failed: errno {}", -lib_fd),
-        ));
-    }
-
-    let maps = read_maps(target.pid)?;
-    let holes = find_free_holes(&maps, target.set_brightness, B_RANGE as u64);
-    let mut code_page = 0u64;
-    for candidate in holes.iter().take(16) {
-        let page = remote_syscall(
-            tid,
-            svc,
-            NR_MMAP,
-            [
-                *candidate,
-                PAGE_SIZE as u64,
-                PROT_RX,
-                MAP_PRIVATE,
-                lib_fd as u64,
-                0,
-            ],
-        )
-        .unwrap_or(0);
-        if page == 0 || page > i64::MAX as u64 {
-            continue;
-        }
-        let distance = (page as i64 - target.set_brightness as i64).abs();
-        if distance <= B_RANGE {
-            code_page = page;
-            break;
-        }
-        let _ = remote_syscall(tid, svc, NR_MUNMAP, [page, PAGE_SIZE as u64, 0, 0, 0, 0]);
-    }
-    if code_page == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            "no code page within branch reach",
-        ));
-    }
-
+    // Allocate the anonymous RW state page first so we can stage strings without touching
+    // the seized target thread's stack pointer (which may sit near a guard page or PAC tag).
     let state_page = remote_syscall(
         tid,
         svc,
@@ -446,7 +403,78 @@ fn map_pages(
     if state_page == 0 || state_page > i64::MAX as u64 {
         return Err(io::Error::new(
             io::ErrorKind::Other,
-            format!("remote mmap failed: errno {}", -(state_page as i64)),
+            format!("remote state mmap failed: errno {}", -(state_page as i64)),
+        ));
+    }
+
+    let path_addr = state_page + PATHBUF as u64;
+    if !poke_bytes(tid, path_addr, path) || !poke32(tid, path_addr + path.len() as u64, 0) {
+        let _ = remote_syscall(tid, svc, NR_MUNMAP, [state_page, PAGE_SIZE as u64, 0, 0, 0, 0]);
+        return Err(io::Error::new(io::ErrorKind::Other, "state path write failed"));
+    }
+
+    let lib_fd = remote_syscall(
+        tid,
+        svc,
+        NR_OPENAT,
+        [AT_FDCWD, path_addr, O_RDONLY_CLOEXEC, 0, 0, 0],
+    )
+    .ok_or_else(|| {
+        let _ = remote_syscall(tid, svc, NR_MUNMAP, [state_page, PAGE_SIZE as u64, 0, 0, 0, 0]);
+        io::Error::new(io::ErrorKind::Other, "remote openat failed")
+    })? as i64;
+    if lib_fd < 0 {
+        let _ = remote_syscall(tid, svc, NR_MUNMAP, [state_page, PAGE_SIZE as u64, 0, 0, 0, 0]);
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("remote openat failed: errno {}", -lib_fd),
+        ));
+    }
+
+    let maps = match read_maps(target.pid) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = remote_syscall(tid, svc, NR_CLOSE, [lib_fd as u64, 0, 0, 0, 0, 0]);
+            let _ = remote_syscall(tid, svc, NR_MUNMAP, [state_page, PAGE_SIZE as u64, 0, 0, 0, 0]);
+            return Err(e);
+        }
+    };
+    let mut holes = find_free_holes(&maps, target.set_brightness, B_RANGE as u64);
+    let center = ((target.set_brightness / 2) + (target.get_support / 2)) as i64;
+    holes.sort_by_key(|&c| (c as i64 - center).abs());
+
+    let mut code_page = 0u64;
+    for candidate in holes {
+        let page = remote_syscall(
+            tid,
+            svc,
+            NR_MMAP,
+            [
+                candidate,
+                PAGE_SIZE as u64,
+                PROT_RX,
+                MAP_PRIVATE,
+                lib_fd as u64,
+                0,
+            ],
+        )
+        .unwrap_or(0);
+        if page == 0 || page > i64::MAX as u64 {
+            continue;
+        }
+        if branch_targets_reachable(target, page) {
+            code_page = page;
+            break;
+        }
+        let _ = remote_syscall(tid, svc, NR_MUNMAP, [page, PAGE_SIZE as u64, 0, 0, 0, 0]);
+    }
+    let _ = remote_syscall(tid, svc, NR_CLOSE, [lib_fd as u64, 0, 0, 0, 0, 0]);
+
+    if code_page == 0 {
+        let _ = remote_syscall(tid, svc, NR_MUNMAP, [state_page, PAGE_SIZE as u64, 0, 0, 0, 0]);
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            "no code page within branch reach",
         ));
     }
 
