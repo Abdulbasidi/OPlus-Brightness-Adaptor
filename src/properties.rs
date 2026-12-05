@@ -71,6 +71,42 @@ pub(crate) fn read_override_max() -> Option<i32> {
     .find(|&v| v > 0)
 }
 
+pub(crate) fn is_ruby_device() -> bool {
+    [
+        "ro.build.product",
+        "ro.product.device",
+        "ro.product.product.device",
+        "ro.product.vendor.device",
+    ]
+    .into_iter()
+    .filter_map(get_prop)
+    .any(|v| {
+        let lower = v.trim().to_ascii_lowercase();
+        lower == "ruby" || lower == "rubypro" || lower == "rubyplus"
+    })
+}
+
+pub(crate) fn read_override_normal_max(hw_max: i32) -> i32 {
+    let clamped_max = hw_max.max(1);
+    if let Some(v) = [
+        crate::paths::vendor_obright_normal_max(),
+        crate::paths::persist_obright_normal_max(),
+    ]
+    .into_iter()
+    .filter_map(get_prop_int)
+    .find(|&v| v > 0)
+    {
+        return v.clamp(1, clamped_max);
+    }
+    // Stock Xiaomi ruby maps manual slider max (s0 = 0.50, 500 nits) to 2047
+    // while reserving 2048..4095 (up to 900 nits) for HBM/auto peak.
+    if clamped_max >= 4095 && is_ruby_device() {
+        2047
+    } else {
+        clamped_max
+    }
+}
+
 pub(crate) fn read_override_min_float() -> Option<f32> {
     [
         crate::paths::vendor_obright_min_float(),
@@ -178,6 +214,29 @@ pub(crate) fn read_doze_brightness() -> Option<i32> {
     .into_iter()
     .filter_map(get_prop_int)
     .find(|&v| v > 0)
+}
+
+pub(crate) fn doze_adaptive_enabled() -> bool {
+    for key in [
+        crate::paths::vendor_doze_brightness(),
+        crate::paths::persist_doze_brightness(),
+    ] {
+        if let Some(raw) = get_prop(key) {
+            if raw.trim().eq_ignore_ascii_case("auto") {
+                return true;
+            }
+        }
+    }
+    if read_doze_brightness().is_some() {
+        return false;
+    }
+    read_bool_prop(
+        &[
+            crate::paths::vendor_doze_adaptive(),
+            crate::paths::persist_doze_adaptive(),
+        ],
+        true,
+    )
 }
 
 pub(crate) fn read_override_node() -> Option<String> {

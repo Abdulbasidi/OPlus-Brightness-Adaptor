@@ -4,6 +4,7 @@ pub mod panel_bindings {
     include!(concat!(env!("OUT_DIR"), "/panel_bindings.rs"));
 }
 
+pub mod als;
 pub mod constants;
 pub mod elf;
 pub mod gui_hook;

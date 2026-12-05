@@ -46,6 +46,9 @@ jobs:
         rustflags = ["-C", "link-arg=--sysroot=${{ github.workspace }}/.android-ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot", "-C", "link-arg=-llog"]
         EOF
 
+    - name: Run unit tests
+      run: cargo test --lib
+
     - name: Build release for Android
       run: cargo build --release --target aarch64-linux-android
 

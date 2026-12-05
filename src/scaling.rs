@@ -9,32 +9,56 @@ pub fn build_brightness_lut(hw_max: i32) -> [u8; 256 * 4] {
     // obright_min is the authoritative raw minimum. Without this conversion the
     // injected LUT keeps the vendor OOS float floor (e.g. ~0.55 on some panels)
     // and never lets the backlight go below ~280 even when obright_min=10.
+    let hw_min = crate::utils::get_min_brightness(false).clamp(1, hw_max.max(1));
+    let normal_max = crate::properties::read_override_normal_max(hw_max);
     let min_float = crate::properties::read_override_min()
         .filter(|&v| v > 0)
         .map(|v| v as f32 / hw_max.max(1) as f32)
         .or_else(crate::properties::read_override_min_float)
         .or_else(|| crate::oos_config::detect_vendor_oos_table().map(|t| t.min_float))
         .unwrap_or(0.0);
-    build_brightness_lut_with_floor(hw_max, min_float)
+    build_brightness_lut_for_range(hw_min, normal_max, hw_max, min_float)
 }
 
 pub fn build_brightness_lut_with_floor(hw_max: i32, min_float: f32) -> [u8; 256 * 4] {
-    let gamma = compute_dynamic_gamma(hw_max);
+    build_brightness_lut_for_range(1, hw_max, hw_max, min_float)
+}
+
+pub fn build_brightness_lut_for_range(
+    hw_min: i32,
+    normal_max: i32,
+    hw_max: i32,
+    min_float: f32,
+) -> [u8; 256 * 4] {
+    let max_hw = hw_max.max(1);
+    let min_hw = hw_min.clamp(1, max_hw);
+    let norm_hw = normal_max.clamp(min_hw, max_hw);
+    let normal_frac = if norm_hw >= max_hw || max_hw <= min_hw {
+        1.0
+    } else {
+        (norm_hw - min_hw) as f32 / (max_hw - min_hw) as f32
+    };
+
+    let gamma = compute_dynamic_gamma(norm_hw);
     let floor = if min_float >= 1.0 / 255.0 {
         min_float.min(NORMAL_MAX_FLOAT * 0.9)
     } else {
         0.0
     };
     let span = (NORMAL_MAX_FLOAT - floor).max(1e-5);
+    let hbm_span = (1.0 - NORMAL_MAX_FLOAT).max(1e-5);
     let mut lut = [0u8; 256 * 4];
     for i in 0..256 {
         let x = i as f32 / 255.0;
-        let ratio = if x <= floor {
+        let curved = if x <= floor {
             0.0
+        } else if x <= NORMAL_MAX_FLOAT || normal_frac >= 0.9999 {
+            let ratio = ((x - floor) / span).min(1.0);
+            ratio.powf(gamma) * normal_frac
         } else {
-            ((x - floor) / span).min(1.0)
+            let hbm_ratio = ((x - NORMAL_MAX_FLOAT) / hbm_span).clamp(0.0, 1.0);
+            normal_frac + (1.0 - normal_frac) * hbm_ratio
         };
-        let curved = ratio.powf(gamma);
         lut[i * 4..(i + 1) * 4].copy_from_slice(&curved.to_le_bytes());
     }
     lut
@@ -71,18 +95,46 @@ pub(crate) fn scale_brightness_curved(
     input_min: i32,
     input_max: i32,
 ) -> i32 {
-    let effective_min = hw_min;
-    if val <= input_min { return effective_min; }
-    if val >= input_max { return hw_max; }
+    scale_brightness_curved_with_normal(val, hw_min, hw_max, hw_max, input_min, input_max)
+}
 
-    let range_input = (input_max - input_min) as f32;
-    let range_hw = (hw_max - effective_min) as f32;
-    let ratio = (val - input_min) as f32 / range_input;
+pub(crate) fn scale_brightness_curved_with_normal(
+    val: i32,
+    hw_min: i32,
+    normal_max: i32,
+    hw_max: i32,
+    input_min: i32,
+    input_max: i32,
+) -> i32 {
+    let effective_min = hw_min.clamp(1, hw_max.max(1));
+    let max_hw = hw_max.max(effective_min);
+    let norm_hw = normal_max.clamp(effective_min, max_hw);
+    if val <= input_min {
+        return effective_min;
+    }
+    if val <= input_max || norm_hw >= max_hw {
+        if val >= input_max {
+            return norm_hw;
+        }
+        let range_input = (input_max - input_min).max(1) as f32;
+        let range_hw = (norm_hw - effective_min) as f32;
+        let ratio = (val - input_min) as f32 / range_input;
+        let gamma = compute_dynamic_gamma(norm_hw);
+        let curve = ratio.powf(gamma);
+        return (effective_min as f32 + curve * range_hw).round() as i32;
+    }
 
-    let gamma = compute_dynamic_gamma(hw_max);
-    let curve = ratio.powf(gamma);
-
-    (effective_min as f32 + curve * range_hw).round() as i32
+    // HBM tail above manual slider max (e.g. ColorOS 8192..10239 -> 2047..4095)
+    let hbm_input_max = if input_max >= 8191 {
+        10239
+    } else {
+        input_max + ((input_max - input_min).max(4) / 4)
+    };
+    if val >= hbm_input_max {
+        return max_hw;
+    }
+    let ratio = (val - input_max) as f32 / (hbm_input_max - input_max).max(1) as f32;
+    (norm_hw as f32 + ratio * (max_hw - norm_hw) as f32).round() as i32
 }
 
 #[cfg(test)]
@@ -183,5 +235,22 @@ mod tests {
         let a = build_brightness_lut_with_floor(511, 8.0 / 4095.0);
         let b = build_brightness_lut_with_floor(511, 0.0);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn test_ruby_two_segment_lut_and_scale() {
+        let lut = build_brightness_lut_for_range(4, 2047, 4095, 4.0 / 4095.0);
+        let read_f32 = |idx: usize| -> f32 {
+            f32::from_le_bytes(lut[idx * 4..(idx + 1) * 4].try_into().unwrap())
+        };
+        assert_eq!(read_f32(0), 0.0);
+        let at_manual_max = 4 + (read_f32(127) * (4095 - 4) as f32).round() as i32;
+        assert_eq!(at_manual_max, 2047);
+        let at_hbm_max = 4 + (read_f32(255) * (4095 - 4) as f32).round() as i32;
+        assert_eq!(at_hbm_max, 4095);
+
+        assert_eq!(scale_brightness_curved_with_normal(222, 4, 2047, 4095, 222, 8191), 4);
+        assert_eq!(scale_brightness_curved_with_normal(8191, 4, 2047, 4095, 222, 8191), 2047);
+        assert_eq!(scale_brightness_curved_with_normal(10239, 4, 2047, 4095, 222, 8191), 4095);
     }
 }

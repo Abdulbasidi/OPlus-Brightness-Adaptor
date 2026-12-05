@@ -638,7 +638,13 @@ pub(crate) fn discover_backlight_with(
         let min = prop_min
             .filter(|v| *v > 0)
             .or_else(|| crate::utils::read_file_int(&format!("{}/min_brightness", dir)).filter(|v| *v > 0))
-            .unwrap_or(1)
+            .unwrap_or_else(|| {
+                if max >= 4095 && crate::properties::is_ruby_device() {
+                    4
+                } else {
+                    1
+                }
+            })
             .clamp(1, max.max(1));
         return Ok(Backlight {
             dir,

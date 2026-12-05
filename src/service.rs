@@ -87,6 +87,7 @@ pub struct Inner {
     pub sysfs_fd: Option<i32>,
     pub persistence_path: Option<PathBuf>,
     pub hook_signal: Arc<HookSignal>,
+    pub adaptive_doze_target: AtomicI32,
 }
 
 impl Inner {
@@ -178,9 +179,19 @@ impl Inner {
     /// `persist.vendor.rianixia.doze_brightness` (or the `persist.sys.` alias)
     /// overrides it with a raw backlight value.
     pub fn doze_level(&self) -> i32 {
-        crate::properties::read_doze_brightness()
-            .unwrap_or_else(|| self.hw_min())
-            .clamp(1, self.hw_max().max(1))
+        if let Some(fixed) = crate::properties::read_doze_brightness() {
+            return fixed.clamp(1, self.hw_max().max(1));
+        }
+        let adaptive = self.adaptive_doze_target.load(Ordering::Relaxed);
+        if adaptive > 0 && crate::properties::doze_adaptive_enabled() {
+            return adaptive.clamp(self.hw_min().max(1), self.hw_max().max(1));
+        }
+        let fallback = if self.hw_max() >= 4095 && crate::properties::is_ruby_device() {
+            32
+        } else {
+            self.hw_min()
+        };
+        fallback.clamp(1, self.hw_max().max(1))
     }
 
     /// Re-apply the configured doze level while the panel is dozing. Called by
@@ -344,7 +355,15 @@ impl Inner {
             BRIGHTNESS_OFF
         } else {
             let range = *self.range.read().unwrap();
-            scale_brightness_curved(raw, self.hw_min(), self.hw_max(), range.min, range.max)
+            let normal_max = crate::properties::read_override_normal_max(self.hw_max());
+            crate::scaling::scale_brightness_curved_with_normal(
+                raw,
+                self.hw_min(),
+                normal_max,
+                self.hw_max(),
+                range.min,
+                range.max,
+            )
         };
 
         if dbg {
@@ -469,6 +488,7 @@ impl PanelService {
             sysfs_fd,
             persistence_path,
             hook_signal: Arc::new(HookSignal::new()),
+            adaptive_doze_target: AtomicI32::new(-1),
         });
         (Self { inner: Arc::clone(&inner) }, inner)
     }

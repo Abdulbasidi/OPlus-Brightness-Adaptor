@@ -177,13 +177,51 @@ pub fn run() {
     }
     log_d(&format!("[DisplayAdaptor] Registered {}", SERVICE_NAME));
 
-    // Keep the configured doze/AOD backlight level stable. A single write at
-    // the state transition can be overwritten by a later DisplayPowerController
-    // brightness update, so re-apply at a low frequency only while dozing.
+    // Keep the configured doze/AOD backlight level stable and, when adaptive
+    // AOD is enabled, dynamically sample the ambient light sensor while in
+    // DOZE/AOD so AOD brightness adapts smoothly to room/outdoor lighting.
     let doze_inner = Arc::clone(&inner);
-    std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        doze_inner.enforce_doze_brightness(dbg);
+    std::thread::spawn(move || {
+        let mut als = crate::als::AlsSession::new();
+        let mut tracker = crate::als::DozeAlsTracker::new();
+        let mut last_logged_target = -1i32;
+        loop {
+            if !doze_inner.is_doze_or_aod() {
+                als.stop(dbg);
+                tracker.reset();
+                doze_inner.adaptive_doze_target.store(-1, std::sync::atomic::Ordering::Relaxed);
+                last_logged_target = -1;
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                continue;
+            }
+
+            if crate::properties::doze_adaptive_enabled() {
+                let lux_opt = als.poll_lux(250, dbg);
+                if let Some(lux) = lux_opt {
+                    let hw_min = doze_inner.hw_min();
+                    let hw_max = doze_inner.hw_max();
+                    let normal_max = crate::properties::read_override_normal_max(hw_max);
+                    let target = tracker.step(lux, hw_min, normal_max, hw_max);
+                    doze_inner
+                        .adaptive_doze_target
+                        .store(target, std::sync::atomic::Ordering::Relaxed);
+                    if dbg && (last_logged_target < 0 || (target - last_logged_target).abs() >= 2) {
+                        log_d(&format!(
+                            "[DozeALS] lux={:.1} -> aod_target={}",
+                            lux, target
+                        ));
+                        last_logged_target = target;
+                    }
+                }
+            } else {
+                als.stop(dbg);
+                tracker.reset();
+                doze_inner.adaptive_doze_target.store(-1, std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+
+            doze_inner.enforce_doze_brightness(dbg);
+        }
     });
 
     // AOSP Settings writes display_color_mode. OPlus color tuning watches

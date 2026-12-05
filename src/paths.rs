@@ -12,6 +12,8 @@ pub(crate) fn persist_obright_min() -> &'static str { "persist.sys.rianixia.obri
 pub(crate) fn vendor_obright_min() -> &'static str { "persist.vendor.rianixia.obright_min" }
 pub(crate) fn persist_obright_max() -> &'static str { "persist.sys.rianixia.obright_max" }
 pub(crate) fn vendor_obright_max() -> &'static str { "persist.vendor.rianixia.obright_max" }
+pub(crate) fn vendor_obright_normal_max() -> &'static str { "persist.vendor.rianixia.obright_normal_max" }
+pub(crate) fn persist_obright_normal_max() -> &'static str { "persist.sys.rianixia.obright_normal_max" }
 pub(crate) fn legacy_devmin() -> &'static str { "persist.sys.rianixia.custom.devmin.brightness" }
 pub(crate) fn legacy_devmax() -> &'static str { "persist.sys.rianixia.custom.devmax.brightness" }
 pub(crate) fn vendor_obright_min_float() -> &'static str { "persist.vendor.rianixia.obright_min_float" }
@@ -39,6 +41,8 @@ pub(crate) fn persist_colormode_sf_vivid() -> &'static str { "persist.sys.rianix
 // DOZE / AOD. Unset means the panel minimum (hw_min).
 pub(crate) fn vendor_doze_brightness() -> &'static str { "persist.vendor.rianixia.doze_brightness" }
 pub(crate) fn persist_doze_brightness() -> &'static str { "persist.sys.rianixia.doze_brightness" }
+pub(crate) fn vendor_doze_adaptive() -> &'static str { "persist.vendor.rianixia.doze_adaptive" }
+pub(crate) fn persist_doze_adaptive() -> &'static str { "persist.sys.rianixia.doze_adaptive" }
 
 // AOD capability switches. The persist.vendor. variant wins so the HAL can be
 // configured under enforcing vendor SELinux; the persist.sys. names in the
